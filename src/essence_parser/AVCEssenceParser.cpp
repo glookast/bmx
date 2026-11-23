@@ -1918,6 +1918,8 @@ AVCEssenceParser::AVCEssenceParser()
 : mCodedPictureParser()
 {
     mSeparateFieldPicture = -1;
+    // The stream's first field parity, known with mSeparateFieldPicture from the first frame and kept across frames
+    mBottomFieldFirst = false;
     mPOCInfo1 = 0;
     mPOCInfo2 = 0;
 
@@ -1978,6 +1980,11 @@ ParsedFrameSize AVCEssenceParser::ParseFrameSize2(const unsigned char *data, uin
         if (mSeparateFieldPicture < 0) {
             mCodedPictureParser.ParseFrameInfo(data, frame_or_field_size);
             mSeparateFieldPicture = mCodedPictureParser.IsFieldPicture();
+            // The stream's first field parity is learnt with its picture coding, wherever that is learnt first: a raw
+            // stream's reader learns it here, and ParseFrameInfo2 then judged a bottom field first stream's first frame
+            // against top field first (MPS-1817)
+            if (IsSeparateFieldPicture())
+                mBottomFieldFirst = mCodedPictureParser.IsBottomField();
         }
         if (mSeparateFieldPicture < 0)
             BMX_EXCEPTION(("Failed to determine whether AVC picture is frame or field coded\n"));
@@ -1985,6 +1992,13 @@ ParsedFrameSize AVCEssenceParser::ParseFrameSize2(const unsigned char *data, uin
         if (mSeparateFieldPicture == 0) {
             // Override the size for a frame coded picture
             mParsedFrameSize.SetSize(frame_or_field_size);
+        } else if (data_size > frame_or_field_size) {
+            // The second field may already be in the data: parse it now. Left for a next call, a reader holding the
+            // rest of its stream (RawEssenceReader at its end) read no more data, and took everything from the first
+            // field on as one frame (MPS-1817)
+            uint32_t second_field_size = mCodedPictureParser.ParseFrameSize(&data[frame_or_field_size],
+                                                                            data_size - frame_or_field_size);
+            mParsedFrameSize.SetSecondFieldSize(second_field_size);
         }
     }
 
@@ -2003,7 +2017,8 @@ ParsedFrameSize AVCEssenceParser::ParseFrameInfo2(const unsigned char *data, Par
             mBottomFieldFirst = mCodedPictureParser.IsBottomField();
     }
 
-    // Only fixed picture coding type and field order is supported
+    // Only fixed picture coding type and field order is supported. The field order is the stream's, set from its first
+    // frame above and judged against at every frame after it
     if (IsSeparateFieldPicture() != mCodedPictureParser.IsFieldPicture()) {
         BMX_EXCEPTION(("AVC picture coding changed to %s coded picture\n",
                        mCodedPictureParser.IsFieldPicture() ? "field" : "frame"));
@@ -2120,7 +2135,8 @@ void AVCEssenceParser::ResetFrameInfo()
     mSecondFieldFrameType = UNKNOWN_FRAME_TYPE;
     mFrameMBSOnlyFlag = true;
     mMBAdaptiveFFEncoding = false;
-    mBottomFieldFirst = false;
+    // mBottomFieldFirst is the stream's, as mSeparateFieldPicture is: resetting it at every frame made the second frame
+    // of a bottom field first stream "change" the field order (MPS-1817)
     mFrameHasActiveSPS = false;
     mFrameHasActivePPS = false;
     mSecondFieldHasActiveSPS = false;
