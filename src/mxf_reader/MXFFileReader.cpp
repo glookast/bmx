@@ -2333,7 +2333,15 @@ bool MXFFileReader::HaveInterFrameEncodingTrack() const
                 essence_type == AVC_HIGH ||
                 essence_type == AVC_HIGH_10 ||
                 essence_type == AVC_HIGH_422 ||
-                essence_type == AVC_HIGH_444)
+                essence_type == AVC_HIGH_444 ||
+                essence_type == HEVC_MAIN ||
+                essence_type == HEVC_MAIN_10 ||
+                essence_type == HEVC_MAIN_12 ||
+                essence_type == HEVC_MAIN_422_10 ||
+                essence_type == HEVC_MAIN_422_12 ||
+                essence_type == HEVC_MAIN_444 ||
+                essence_type == HEVC_MAIN_444_10 ||
+                essence_type == HEVC_MAIN_444_12)
             {
                 return true;
             }

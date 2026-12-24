@@ -10,19 +10,27 @@
  * - Generates correct MXF descriptors with HEVCSubDescriptor
  * - Sets proper essence container and picture essence coding ULs
  * - Writes a valid MXF OP1a file with HEVC frame data
+ * - Reads such a file from the key frame its clip's first picture is decoded from
  */
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include <bmx/EssenceType.h>
 #include <bmx/mxf_helper/HEVCMXFDescriptorHelper.h>
 #include <bmx/essence_parser/HEVCEssenceParser.h>
 #include <bmx/writer_helper/HEVCWriterHelper.h>
+#include <bmx/mxf_op1a/OP1AFile.h>
 #include <bmx/mxf_op1a/OP1ATrack.h>
+#include <bmx/mxf_reader/MXFFileReader.h>
 #include <bmx/Utils.h>
 
 #include <libMXF++/MXF.h>
@@ -468,6 +476,189 @@ static void test_hevc_index_long_gop_b_pictures()
     PASS();
 }
 
+// Display order I0 b1 b2 P3 | b4 b5 I6 b7 b8 P9 b10 b11 P12, in coded order: an IDR, then an open GOP's CRA with its
+// two RASL pictures.
+static const TestPicture OPEN_GOP_PICTURES[] = {
+    {HEVC_IDR_N_LP, 2, 0},  {HEVC_TRAIL_R, 1, 3}, {HEVC_TRAIL_N, 0, 1}, {HEVC_TRAIL_N, 0, 2},
+    {HEVC_CRA_NUT, 2, 6},   {HEVC_RASL_N, 0, 4},  {HEVC_RASL_N, 0, 5},  {HEVC_TRAIL_R, 1, 9},
+    {HEVC_TRAIL_N, 0, 7},   {HEVC_TRAIL_N, 0, 8}, {HEVC_TRAIL_R, 1, 12}, {HEVC_TRAIL_N, 0, 10},
+    {HEVC_TRAIL_N, 0, 11},
+};
+static const size_t OPEN_GOP_PICTURE_COUNT = sizeof(OPEN_GOP_PICTURES) / sizeof(OPEN_GOP_PICTURES[0]);
+
+// Writes the pictures from 'first' (coded order) to an OP1a whose clip starts 'start_offset' edit units after the
+// first one written and ends 'end_offset' (<= 0) before the last
+static void write_open_gop_clip(const char *filename, size_t first, int64_t start_offset, int64_t end_offset)
+{
+    uint8_t log2_max_poc_lsb = fixture_log2_max_poc_lsb();
+
+    OP1AFile clip(OP1A_DEFAULT_FLAVOUR, File::openNew(filename), {25, 1});
+    clip.SetOutputStartOffset(start_offset);
+    clip.SetOutputEndOffset(end_offset);
+    OP1ATrack *track = clip.CreateTrack(HEVC_MAIN_10);
+    clip.PrepareWrite();
+    for (size_t i = first; i < OPEN_GOP_PICTURE_COUNT; i++) {
+        const TestPicture &picture = OPEN_GOP_PICTURES[i];
+        bool irap = (picture.nal_type >= HEVC_BLA_W_LP && picture.nal_type <= HEVC_CRA_NUT);
+        std::vector<unsigned char> au = make_access_unit(irap, picture.nal_type, picture.slice_type, picture.poc_lsb,
+                                                         log2_max_poc_lsb);
+        track->WriteSamples(&au[0], (uint32_t)au.size(), 1);
+    }
+    clip.CompleteWrite();
+}
+
+// Restates the picture essence coding of the clip written above. The writer derives the label from the SPS, which is
+// Main 10 here
+static bool restate_picture_essence_coding(const char *filename, const mxfUL &label)
+{
+    std::ifstream in(filename, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+
+    const char *from = (const char*)&MXF_CMDEF_L(HEVC_MAIN_10);
+    size_t count = 0;
+    std::vector<char>::iterator pos = bytes.begin();
+    while ((pos = std::search(pos, bytes.end(), from, from + sizeof(mxfUL))) != bytes.end()) {
+        memcpy(&*pos, &label, sizeof(mxfUL));
+        pos += sizeof(mxfUL);
+        count++;
+    }
+
+    std::ofstream out(filename, std::ios::binary | std::ios::trunc);
+    out.write(&bytes[0], (std::streamsize)bytes.size());
+    return count > 0 && out.good();
+}
+
+static bool read_first_nal_type(MXFFileReader *reader, uint8_t *nal_type)
+{
+    if (reader->Read(1) != 1)
+        return false;
+    std::unique_ptr<Frame> frame(reader->GetTrackReader(0)->GetFrameBuffer()->GetLastFrame(true));
+    if (!frame.get() || frame->IsEmpty())
+        return false;
+
+    // the first VCL NAL unit, after any parameter sets
+    const unsigned char *data = frame->GetBytes();
+    for (uint32_t i = 0; i + 3 < frame->GetSize(); i++) {
+        if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
+            *nal_type = (data[i + 3] >> 1) & 0x3f;
+            if (*nal_type < HEVC_VPS_NUT)
+                return true;
+        }
+    }
+    return false;
+}
+
+static void test_hevc_reader_precharge_and_rollout()
+{
+    // GKX-1431: the reader counted no pre-charge and no rollout for an HEVC track (HaveInterFrameEncodingTrack listed
+    // MPEG-2 Long GOP and AVC alone), so the default read of a clip starting after its key frame started at the clip's
+    // Origin: a RASL picture came first and the CRA never came.
+    TEST("MXFFileReader reads an HEVC clip from the key frame its first picture is decoded from");
+
+    static const struct
+    {
+        const char *name;
+        size_t first;
+        int64_t start_offset;
+        int64_t end_offset;
+        int16_t precharge;
+        int16_t rollout;
+        uint8_t first_nal_type;
+    } cases[] = {
+        {"clip from the IDR",                        0, 0,  0,  0, 0, HEVC_IDR_N_LP},
+        {"clip from the CRA, over the first GOP",    0, 6,  0, -2, 0, HEVC_CRA_NUT},
+        {"clip from b7, after the CRA",              0, 7,  0, -3, 0, HEVC_CRA_NUT},
+        {"clip from the RASL b4, decoded from the IDR", 0, 4, 0, -4, 0, HEVC_IDR_N_LP},
+        {"essence from the CRA, its RASL before the clip", 4, 2, 0, -2, 0, HEVC_CRA_NUT},
+        {"clip ending on b7, stored one later",      4, 2, -5, -2, 1, HEVC_CRA_NUT},
+    };
+
+    static const char filename[] = "test_hevc_op1a_precharge.mxf";
+    char message[256];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        write_open_gop_clip(filename, cases[i].first, cases[i].start_offset, cases[i].end_offset);
+
+        MXFFileReader reader;
+        ASSERT_TRUE(reader.Open(filename) == MXFFileReader::MXF_RESULT_SUCCESS, "the clip does not open");
+        ASSERT_TRUE(reader.GetTrackReader(0)->GetTrackInfo()->essence_type == HEVC_MAIN_10, "not read as HEVC Main 10");
+        const int64_t duration = (int64_t)(OPEN_GOP_PICTURE_COUNT - cases[i].first) - cases[i].start_offset +
+                                 cases[i].end_offset;
+        const MXFTrackReader *track = reader.GetTrackReader(0);
+        const int precharge = track->GetPrecharge(0, true);
+        const int rollout = track->GetRollout(duration - 1, true);
+        uint8_t nal_type = 0xff;
+        const bool have_first = read_first_nal_type(&reader, &nal_type);
+        snprintf(message, sizeof(message),
+                 "%s: duration %d, precharge %d (not limited %d, reader %d), rollout %d, read [%d, +%d), first NAL %d",
+                 cases[i].name, (int)reader.GetDuration(), precharge, (int)track->GetPrecharge(0, false),
+                 (int)reader.GetMaxPrecharge(0, true), rollout, (int)reader.GetReadStartPosition(),
+                 (int)reader.GetReadDuration(), have_first ? nal_type : -1);
+        ASSERT_TRUE(reader.GetDuration() == duration, message);
+        ASSERT_TRUE(precharge == cases[i].precharge && track->GetPrecharge(0, false) == cases[i].precharge, message);
+        ASSERT_TRUE(reader.GetMaxPrecharge(0, true) == cases[i].precharge, message);
+        ASSERT_TRUE(rollout == cases[i].rollout, message);
+        ASSERT_TRUE(reader.GetReadStartPosition() == cases[i].precharge, message);
+        ASSERT_TRUE(reader.GetReadDuration() == duration - cases[i].precharge + cases[i].rollout, message);
+        ASSERT_TRUE(have_first && nal_type == cases[i].first_nal_type, message);
+    }
+
+    remove(filename);
+    PASS();
+}
+
+static void test_hevc_reader_precharge_of_every_type()
+{
+    // As for AVC, the types that may code between pictures have a pre-charge and the intra types have none
+    TEST("MXFFileReader counts the pre-charge of every HEVC long-GOP essence type, and of no intra type");
+
+    static const struct
+    {
+        const mxfUL *label;
+        EssenceType essence_type;
+        bool inter;
+    } types[] = {
+        {&MXF_CMDEF_L(HEVC_MAIN_8),            HEVC_MAIN,              true},
+        {&MXF_CMDEF_L(HEVC_MAIN_10),           HEVC_MAIN_10,           true},
+        {&MXF_CMDEF_L(HEVC_MAIN_12),           HEVC_MAIN_12,           true},
+        {&MXF_CMDEF_L(HEVC_MAIN_422_10),       HEVC_MAIN_422_10,       true},
+        {&MXF_CMDEF_L(HEVC_MAIN_422_12),       HEVC_MAIN_422_12,       true},
+        {&MXF_CMDEF_L(HEVC_MAIN_444),          HEVC_MAIN_444,          true},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_10),       HEVC_MAIN_444_10,       true},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_12),       HEVC_MAIN_444_12,       true},
+        {&MXF_CMDEF_L(HEVC_MAIN_INTRA_8),      HEVC_MAIN_INTRA,        false},
+        {&MXF_CMDEF_L(HEVC_MAIN_INTRA_10),     HEVC_MAIN_10_INTRA,     false},
+        {&MXF_CMDEF_L(HEVC_MAIN_INTRA_12),     HEVC_MAIN_12_INTRA,     false},
+        {&MXF_CMDEF_L(HEVC_MAIN_422_INTRA_10), HEVC_MAIN_422_10_INTRA, false},
+        {&MXF_CMDEF_L(HEVC_MAIN_422_INTRA_12), HEVC_MAIN_422_12_INTRA, false},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_INTRA),    HEVC_MAIN_444_INTRA,    false},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_INTRA_10), HEVC_MAIN_444_10_INTRA, false},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_INTRA_12), HEVC_MAIN_444_12_INTRA, false},
+        {&MXF_CMDEF_L(HEVC_MAIN_444_INTRA_16), HEVC_MAIN_444_16_INTRA, false},
+    };
+
+    static const char filename[] = "test_hevc_op1a_types.mxf";
+    char message[256];
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        write_open_gop_clip(filename, 4, 2, -5);
+        ASSERT_TRUE(restate_picture_essence_coding(filename, *types[i].label), "the clip's label is not Main 10");
+
+        MXFFileReader reader;
+        const char *name = essence_type_to_string(types[i].essence_type);
+        ASSERT_TRUE(reader.Open(filename) == MXFFileReader::MXF_RESULT_SUCCESS, name);
+        ASSERT_TRUE(reader.GetTrackReader(0)->GetTrackInfo()->essence_type == types[i].essence_type, name);
+        const MXFTrackReader *track = reader.GetTrackReader(0);
+        const int precharge = track->GetPrecharge(0, true);
+        const int rollout = track->GetRollout(reader.GetDuration() - 1, true);
+        snprintf(message, sizeof(message), "%s: precharge %d, rollout %d", name, precharge, rollout);
+        ASSERT_TRUE(precharge == (types[i].inter ? -2 : 0), message);
+        ASSERT_TRUE(rollout == (types[i].inter ? 1 : 0), message);
+    }
+
+    remove(filename);
+    PASS();
+}
+
 static void test_picture_essence_coding_uls()
 {
     TEST("HEVC picture essence coding ULs match ST 381-5 Table 3");
@@ -698,6 +889,8 @@ int main(int argc, const char **argv)
     test_hevc_parser_irap_and_parameter_sets();
     test_hevc_index_intra_trail_pictures();
     test_hevc_index_long_gop_b_pictures();
+    test_hevc_reader_precharge_and_rollout();
+    test_hevc_reader_precharge_of_every_type();
 
     printf("\n================================================\n");
     printf("Results: %d/%d tests passed\n", pass_count, test_count);
