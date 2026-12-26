@@ -129,7 +129,7 @@ int mxf_uu_get_track_datadef(MXFMetadataSet *trackSet, mxfUL *dataDef)
 int mxf_uu_get_track_reference(MXFMetadataSet *trackSet, mxfUMID *sourcePackageUID, uint32_t *sourceTrackID)
 {
     MXFMetadataSet *sequenceSet;
-    MXFMetadataSet *sourceClipSet;
+    MXFMetadataSet *sourceClipSet = NULL;
     uint32_t sequenceComponentCount;
     uint8_t *arrayElement;
     uint32_t i;
@@ -156,7 +156,8 @@ int mxf_uu_get_track_reference(MXFMetadataSet *trackSet, mxfUMID *sourcePackageU
                 break;
             }
         }
-        if (!mxf_is_subclass_of(sourceClipSet->headerMetadata->dataModel, &sourceClipSet->key,
+        if (sourceClipSet == NULL ||
+            !mxf_is_subclass_of(sourceClipSet->headerMetadata->dataModel, &sourceClipSet->key,
                                 &MXF_SET_K(SourceClip)))
         {
             return 0;
