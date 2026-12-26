@@ -278,6 +278,9 @@ int64_t bmx::convert_position(int64_t in_position, int64_t factor_top, int64_t f
     if (in_position == 0 || factor_top == factor_bottom)
         return in_position;
 
+    // eg. an edit rate 0/1 in a file; an integer division by 0 ends the process on x86
+    BMX_CHECK_M(factor_bottom != 0, ("Can't convert a position using a rate that is 0"));
+
     if (in_position < 0) {
         if (rounding == ROUND_UP || (rounding == ROUND_AUTO && factor_top < factor_bottom))
             return -convert_position(-in_position, factor_top, factor_bottom, ROUND_DOWN);

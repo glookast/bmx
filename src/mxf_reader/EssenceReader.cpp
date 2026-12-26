@@ -57,6 +57,10 @@ using namespace bmx;
 using namespace mxfpp;
 
 
+// element sizes from here on are compared with the file size before memory is allocated
+#define LARGE_ELEMENT_SIZE      (32 * 1024 * 1024)
+
+
 EssenceReaderBuffer::EssenceReaderBuffer(MXFFileReader *file_reader)
 {
     mFileReader = file_reader;
@@ -496,6 +500,22 @@ bool EssenceReader::IsComplete() const
     return mEssenceChunkHelper.IsComplete() && mIndexTableHelper.IsComplete();
 }
 
+void EssenceReader::CheckDataAvailable(int64_t size)
+{
+    // Memory is allocated for the size that the file states before the data is read. A large size is therefore compared
+    // with what is left in the file; a read of data that isn't there fails in any case.
+    if (size < LARGE_ELEMENT_SIZE || !mFile->isSeekable())
+        return;
+
+    int64_t file_size = mFile->size();
+    if (file_size < 0)
+        return;
+
+    BMX_CHECK_M(size <= file_size - mFile->tell(),
+                ("Essence data size %" PRId64 " at file position %" PRId64 " exceeds the file size %" PRId64,
+                 size, mFile->tell(), file_size));
+}
+
 uint32_t EssenceReader::ReadClipWrappedSamples(uint32_t num_samples)
 {
     // for incomplete clip wrapped files only support seeking to position 0
@@ -526,6 +546,7 @@ uint32_t EssenceReader::ReadClipWrappedSamples(uint32_t num_samples)
             current_file_position = file_position;
 
             BMX_CHECK(size <= UINT32_MAX);
+            CheckDataAvailable(size);
             frame->Grow((uint32_t)size);
             uint32_t num_read = mFile->read(frame->GetBytesAvailable(), (uint32_t)size);
             current_file_position += num_read;
@@ -634,6 +655,8 @@ uint32_t EssenceReader::ReadFrameWrappedSamples(uint32_t num_samples)
 
                 if (frame) {
                     BMX_CHECK(len <= UINT32_MAX);
+                    if (!mParseOnly)
+                        CheckDataAvailable((int64_t)len);
                     frame->Grow((uint32_t)len);
                     if (!mParseOnly)
                     {

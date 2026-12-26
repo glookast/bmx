@@ -171,6 +171,10 @@ void ByteArray::Grow(uint32_t min_size)
 {
     BMX_ASSERT(!mIsCopy);
 
+    // the caller writes min_size bytes and so the sum must not wrap around to a size that is available
+    BMX_CHECK_M(min_size <= UINT32_MAX - mSize,
+                ("Byte array size %u + %u is not supported", mSize, min_size));
+
     if (mSize + min_size > mAllocatedSize)
         Reallocate(mSize + min_size);
 }
@@ -182,7 +186,7 @@ void ByteArray::Allocate(uint32_t min_size)
     if (mAllocatedSize >= min_size)
         return;
 
-    uint32_t size = ((min_size / mAllocBlockSize) + 1) * mAllocBlockSize;
+    uint32_t size = GetAllocSize(min_size);
 
     delete [] mBytes;
     mBytes = 0;
@@ -192,6 +196,13 @@ void ByteArray::Allocate(uint32_t min_size)
     mBytes = new unsigned char[size];
     memset(mBytes, 0, size);
     mAllocatedSize = size;
+}
+
+uint32_t ByteArray::GetAllocSize(uint32_t min_size) const
+{
+    // round up to a number of blocks, unless that exceeds the maximum size
+    uint64_t size = ((uint64_t)min_size / mAllocBlockSize + 1) * mAllocBlockSize;
+    return (size <= UINT32_MAX ? (uint32_t)size : min_size);
 }
 
 void ByteArray::Reallocate(uint32_t min_size)
@@ -206,7 +217,7 @@ void ByteArray::Reallocate(uint32_t min_size)
         mBytes = 0;
     }
 
-    uint32_t size = ((min_size / mAllocBlockSize) + 1) * mAllocBlockSize;
+    uint32_t size = GetAllocSize(min_size);
 
     unsigned char *newBytes = new unsigned char[size];
     if (mSize > 0) {

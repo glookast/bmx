@@ -61,6 +61,15 @@ static const mxfKey ESSENCE_MARK_UTF16_KEY =
 
 
 
+// The elements would be read and kept up to the end of the file if the array length is damaged.
+// An array that goes past the end of the system element was always refused, but only after it was read.
+static void CheckArrayLen(uint32_t array_len, uint32_t element_len, uint64_t read_count, uint64_t len)
+{
+    BMX_CHECK_M(read_count <= len && (uint64_t)array_len * element_len <= len - read_count,
+                ("System scheme 1 array of %u elements exceeds the system element", array_len));
+}
+
+
 SystemScheme1Reader::SystemScheme1Reader(File *file, Rational frame_rate, bool is_bbc_preservation_file)
 {
     mFile = file;
@@ -112,6 +121,7 @@ bool SystemScheme1Reader::ProcessFrameMetadata(const mxfKey *key, uint64_t len)
                 SMPTE12MTimecode s12m;
                 BMX_CHECK_M(array_len == 0 || element_len == sizeof(s12m.bytes),
                             ("Unexpected system scheme 1 timecode array element length %u", element_len));
+                CheckArrayLen(array_len, sizeof(s12m.bytes), read_count, len);
 
                 uint32_t i;
                 for (i = 0; i < array_len; i++) {
@@ -134,6 +144,7 @@ bool SystemScheme1Reader::ProcessFrameMetadata(const mxfKey *key, uint64_t len)
 
                     BMX_CHECK_M(array_len == 0 || element_len == 4,
                                 ("Unexpected BBC preservation CRC-32 array element length %u", element_len));
+                    CheckArrayLen(array_len, 4, read_count, len);
 
                     uint32_t crc32;
                     uint32_t i;
@@ -201,7 +212,7 @@ bool SDTICPSystemMetadataReader::ProcessFrameMetadata(const mxfKey *key, uint64_
 
     BMX_CHECK_M(len >= 2 && len <= 57,
                 ("Unexpected len %" PRIu64 " for system metadata pack", len));
-    unsigned char bytes[57];
+    unsigned char bytes[57] = {0}; // the pack can be shorter
     uint32_t num_read = sizeof(bytes);
     if (num_read > len)
         num_read = (uint32_t)len;

@@ -52,6 +52,10 @@ using namespace bmx;
 using namespace mxfpp;
 
 
+// stream sizes from here on are compared with the file size before memory is allocated
+#define LARGE_STREAM_SIZE   (32 * 1024 * 1024)
+
+
 GenericStreamReader::GenericStreamReader(mxfpp::File *mxf_file, uint32_t stream_id, const vector<mxfKey> &expected_stream_keys)
 : BMXIO()
 {
@@ -248,6 +252,12 @@ void GenericStreamReader::Read(FILE *file, BMXIO *bmx_io, unsigned char **data, 
                     if (data) {
                         if (len > UINT32_MAX || (uint64_t)buffer.GetAllocatedSize() + len > UINT32_MAX)
                             BMX_EXCEPTION(("Stream data size exceeds maximum supported in-memory size"));
+                        // don't allocate a large size that the file states but doesn't have
+                        if (len >= LARGE_STREAM_SIZE && mMXFFile->isSeekable()) {
+                            int64_t file_size = mMXFFile->size();
+                            if (file_size >= 0 && (int64_t)len > file_size - mMXFFile->tell())
+                                BMX_EXCEPTION(("Stream data size %" PRIu64 " exceeds the file size", len));
+                        }
                         buffer.Grow((uint32_t)len);
                     } else if (file || bmx_io) {
                         buffer.Allocate(8192);
