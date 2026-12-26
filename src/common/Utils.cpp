@@ -280,6 +280,8 @@ int64_t bmx::convert_position(int64_t in_position, int64_t factor_top, int64_t f
 
     // eg. an edit rate 0/1 in a file; an integer division by 0 ends the process on x86
     BMX_CHECK_M(factor_bottom != 0, ("Can't convert a position using a rate that is 0"));
+    // -2^63 is its own negative in 64 bits, and so the calls below for a negative position would never end
+    BMX_CHECK_M(in_position != INT64_MIN, ("Can't convert position -2^63"));
 
     if (in_position < 0) {
         if (rounding == ROUND_UP || (rounding == ROUND_AUTO && factor_top < factor_bottom))
@@ -348,10 +350,13 @@ bool bmx::get_sample_sequence(Rational lower_edit_rate, Rational higher_edit_rat
     if (lower_edit_rate == higher_edit_rate) {
         sample_sequence->push_back(1);
     } else {
-        int64_t num_higher_samples = ((int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator) /
-                                        ((int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator);
-        int64_t remainder = ((int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator) %
-                                    ((int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator);
+        int64_t factor_top = (int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator;
+        int64_t factor_bottom = (int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator;
+        if (factor_bottom == 0)
+            return false;
+
+        int64_t num_higher_samples = factor_top / factor_bottom;
+        int64_t remainder = factor_top % factor_bottom;
         if (num_higher_samples > 0) {
             if (remainder == 0) {
                 // fixed integer number of reader samples for each clip sample
@@ -993,7 +998,9 @@ bmx::UUID bmx::create_uuid_from_name(const string &name)
 
 uint16_t bmx::get_rounded_tc_base(Rational rate)
 {
-    return (uint16_t)((rate.numerator + rate.denominator/2) / rate.denominator);
+    if (rate.denominator == 0)
+        return 0;
+    return (uint16_t)(((int64_t)rate.numerator + rate.denominator / 2) / rate.denominator);
 }
 
 string bmx::get_duration_string(int64_t count, Rational rate)

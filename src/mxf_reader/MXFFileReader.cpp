@@ -1693,6 +1693,39 @@ void MXFFileReader::GetStartTimecodes(Preface *preface, Track *infile_mp_track)
     }
 }
 
+// The source timecodes tell where the clip comes from and are not needed to read it. A file in which an edit rate or a
+// start position in this information is damaged is therefore read without a source timecode. The 2 functions return
+// false for what can't be converted.
+
+static bool convert_source_position(Track *track, int64_t position, Track *ref_track, int64_t *ref_position)
+{
+    Rational edit_rate = normalize_rate(track->getEditRate());
+    Rational ref_edit_rate = normalize_rate(ref_track->getEditRate());
+    if (position != 0 && (edit_rate.numerator == 0 || ref_edit_rate.numerator == 0 || position == INT64_MIN)) {
+        log_warn("Failed to convert source position %" PRId64 " with edit rate %d/%d to edit rate %d/%d\n",
+                 position, edit_rate.numerator, edit_rate.denominator,
+                 ref_edit_rate.numerator, ref_edit_rate.denominator);
+        return false;
+    }
+
+    *ref_position = convert_position(edit_rate, position, ref_edit_rate, ROUND_AUTO);
+    return true;
+}
+
+static bool convert_source_tc_offset(Track *track, int64_t offset, uint16_t tc_base, int64_t *tc_offset)
+{
+    Rational edit_rate = normalize_rate(track->getEditRate());
+    if (offset != 0 && (get_rounded_tc_base(edit_rate) == 0 || offset == INT64_MIN)) {
+        log_warn("Failed to convert source timecode offset %" PRId64 " of track %d with edit rate %d/%d\n",
+                 offset, track->haveTrackID() ? track->getTrackID() : 0,
+                 edit_rate.numerator, edit_rate.denominator);
+        return false;
+    }
+
+    *tc_offset = convert_tc_offset(edit_rate, offset, tc_base);
+    return true;
+}
+
 bool MXFFileReader::GetStartTimecode(GenericPackage *package, Track *ref_track, int64_t offset, Timecode *timecode)
 {
     // find the first track with a timecode component
@@ -1728,9 +1761,8 @@ bool MXFFileReader::GetStartTimecode(GenericPackage *package, Track *ref_track, 
     // the timecode offset is 0 or it is the offset in the referenced track converted to an offset in the timecode track
     BMX_ASSERT(offset == 0 || ref_track);
     int64_t tc_offset = offset;
-    if (ref_track)
-        tc_offset = convert_tc_offset(normalize_rate(ref_track->getEditRate()), offset,
-                                      tc_component->getRoundedTimecodeBase());
+    if (ref_track && !convert_source_tc_offset(ref_track, offset, tc_component->getRoundedTimecodeBase(), &tc_offset))
+        return false;
 
     timecode->Init(tc_component->getRoundedTimecodeBase(),
                    tc_component->getDropFrame(),
@@ -1817,9 +1849,11 @@ bool MXFFileReader::GetPhysicalSourceStartTimecodes(GenericPackage *package, Tra
         // the timecode offset is 0 or it is the offset in the referenced track converted to an offset in the timecode track
         BMX_ASSERT(offset == 0 || ref_track);
         int64_t tc_offset = offset;
-        if (ref_track)
-            tc_offset = convert_tc_offset(normalize_rate(ref_track->getEditRate()), offset,
-                                          tc_component->getRoundedTimecodeBase());
+        if (ref_track &&
+            !convert_source_tc_offset(ref_track, offset, tc_component->getRoundedTimecodeBase(), &tc_offset))
+        {
+            return false;
+        }
 
         if (tc_offset >= filler) {
             Timecode *timecode = new Timecode(tc_component->getRoundedTimecodeBase(),
@@ -1874,11 +1908,12 @@ bool MXFFileReader::GetReferencedPackage(Preface *preface, Track *track, int64_t
         if (!ref_track)
             return false;
 
-        int64_t ref_offset = convert_position(normalize_rate(track->getEditRate()),
-                                              source_clip->getStartPosition() + offset_in,
-                                              normalize_rate(ref_track->getEditRate()),
-                                              ROUND_AUTO);
-        ref_offset += ref_track->getOrigin();
+        // the sums are unsigned because the values in a damaged file can be anything
+        int64_t offset = (int64_t)((uint64_t)source_clip->getStartPosition() + (uint64_t)offset_in);
+        int64_t ref_offset;
+        if (!convert_source_position(track, offset, ref_track, &ref_offset))
+            return false;
+        ref_offset = (int64_t)((uint64_t)ref_offset + (uint64_t)ref_track->getOrigin());
 
         // check the package type and try next referenced package if wrong type
         bool type_match = false;

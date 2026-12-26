@@ -2608,12 +2608,15 @@ int mxf_get_riff_chunk_id_type_item(MXFMetadataSet *set, const mxfKey *itemKey, 
 
 /* The element count is stated by the file. A count that is larger than the number of elements the item holds is
    replaced by that number, with a warning: no element is read behind the item and every element that is there is
-   returned, as before. An array that states elements and doesn't hold a single one, eg. because the element length is
-   wrong, is refused. */
+   returned, as before. An item that is the array header only, and states elements, is therefore an empty array. An item
+   with data that doesn't hold a single element of the stated length is refused, because that length is wrong or the
+   data was cut. */
 static int get_checked_array_header(const MXFMetadataItem *item, uint32_t *count, uint32_t *elementLen)
 {
     uint32_t heldCount;
 
+    /* a caller that ignores the result, as some of the examples do, has no elements */
+    *count = 0;
     CHK_ORET(item->length >= 8);
 
     mxf_get_array_header(item->value, count, elementLen);
@@ -2625,10 +2628,11 @@ static int get_checked_array_header(const MXFMetadataItem *item, uint32_t *count
     heldCount = (*elementLen == 0 ? 0 : (uint32_t)(item->length - 8) / *elementLen);
     if (*count > heldCount)
     {
-        if (heldCount == 0)
+        if (heldCount == 0 && (item->length > 8 || *elementLen == 0))
         {
             mxf_log_error("Array item states %u elements of length %u and its length is %u"
                           LOG_LOC_FORMAT, *count, *elementLen, item->length, LOG_LOC_PARAMS);
+            *count = 0;
             return 0;
         }
 

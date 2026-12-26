@@ -315,10 +315,29 @@ static bool test_array_count()
         CHECK(steps == 2, "iterator returned %u elements", steps);
     }
 
-    // not one element is there
+    // nothing is there but the count, and the array is read as an empty array
+    CHECK(s.Set(&ARRAY_KEY, make_array(255, 16, 0)), "set failed");
+    CHECK(mxf_get_array_item_count(s.set, &ARRAY_KEY, &count) && count == 0, "array header only has count %u", count);
+    CHECK(!mxf_get_array_item_element(s.set, &ARRAY_KEY, 0, &element), "got an element behind the array header");
+    CHECK(mxf_initialise_array_item_iterator(s.set, &ARRAY_KEY, &iter), "no iterator for the array header only");
+    CHECK(!mxf_next_array_item_element(&iter, &element, &element_len), "iterator returned an element");
+    CHECK(s.Set(&ARRAY_KEY, make_array(4, 0, 0)), "set failed");
+    CHECK(!mxf_get_array_item_count(s.set, &ARRAY_KEY, &count), "element length 0 is accepted without data");
+
+    // there is data, but not one element of the stated length
     CHECK(s.Set(&ARRAY_KEY, make_array(1, 16, 15)), "set failed");
     CHECK(!mxf_get_array_item_count(s.set, &ARRAY_KEY, &count), "array without an element is accepted");
+    iter.numElements = 1;
+    iter.currentElement = 0;
     CHECK(!mxf_initialise_array_item_iterator(s.set, &ARRAY_KEY, &iter), "iterator for no element");
+    CHECK(!mxf_next_array_item_element(&iter, &element, &element_len), "the refused iterator returns an element");
+
+    // the array header is cut
+    CHECK(s.Set(&ARRAY_KEY, Bytes(4)), "set failed");
+    iter.numElements = 1;
+    iter.currentElement = 0;
+    CHECK(!mxf_initialise_array_item_iterator(s.set, &ARRAY_KEY, &iter), "iterator for half an array header");
+    CHECK(!mxf_next_array_item_element(&iter, &element, &element_len), "the refused iterator returns an element");
     CHECK(s.Set(&ARRAY_KEY, make_array(4, 0, 32)), "set failed");
     CHECK(!mxf_get_array_item_count(s.set, &ARRAY_KEY, &count), "element length 0 is accepted");
     return true;
@@ -668,6 +687,131 @@ static bool test_package_circle()
     return true;
 }
 
+// A tape source package with a timecode that starts at 0. The clip is g_tape_position frames into the tape. With
+// g_copy_position >= 0 the clip is a copy of another file, which is g_copy_position into the tape and has no edit rate.
+static const mxfRational TAPE_RATE = {50, 1};
+static const mxfRational ZERO_RATE = {0, 1};
+static int64_t g_tape_position = 0;
+static mxfRational g_tape_rate = TAPE_RATE;
+static int64_t g_copy_position = -1;
+
+static void add_tape_track(OP1AFile *clip, SourcePackage *tape, uint32_t id, mxfRational rate, const mxfUL &data_def,
+                           StructuralComponent *component)
+{
+    Track *track = new Track(clip->GetHeaderMetadata());
+    tape->appendTracks(track);
+    track->setTrackID(id);
+    track->setTrackNumber(id);
+    track->setEditRate(rate);
+    track->setOrigin(0);
+    Sequence *sequence = new Sequence(clip->GetHeaderMetadata());
+    track->setSequence(sequence);
+    sequence->setDataDefinition(data_def);
+    sequence->setDuration(1000000);
+    sequence->appendStructuralComponents(component);
+    component->setDataDefinition(data_def);
+    component->setDuration(1000000);
+}
+
+static SourceClip* create_source_clip(OP1AFile *clip, mxfUMID package_uid, uint32_t track_id, int64_t position)
+{
+    SourceClip *source_clip = new SourceClip(clip->GetHeaderMetadata());
+    source_clip->setSourcePackageID(package_uid);
+    source_clip->setSourceTrackID(track_id);
+    source_clip->setStartPosition(position);
+    return source_clip;
+}
+
+static SourcePackage* add_source_package(OP1AFile *clip, GenericDescriptor *descriptor)
+{
+    Preface *preface = clip->GetHeaderMetadata()->getPreface();
+    SourcePackage *file_package = preface->findFileSourcePackages()[0];
+    SourcePackage *package = new SourcePackage(clip->GetHeaderMetadata());
+    preface->getContentStorage()->appendPackages(package);
+    package->setPackageUID(OP1AFile::CreatePackageUID());
+    package->setPackageCreationDate(file_package->getPackageCreationDate());
+    package->setPackageModifiedDate(file_package->getPackageModifiedDate());
+    package->setDescriptor(descriptor);
+    return package;
+}
+
+static void add_tape(OP1AFile *clip)
+{
+    HeaderMetadata *header = clip->GetHeaderMetadata();
+    SourcePackage *file_package = header->getPreface()->findFileSourcePackages()[0];
+
+    SourcePackage *tape = add_source_package(
+        clip, dynamic_cast<GenericDescriptor*>(header->createAndWrap(&MXF_SET_K(TapeDescriptor))));
+    add_tape_track(clip, tape, 1, g_tape_rate, MXF_DDEF_L(Sound), create_source_clip(clip, g_Null_UMID, 0, 0));
+    TimecodeComponent *timecode = new TimecodeComponent(header);
+    timecode->setRoundedTimecodeBase(25);
+    timecode->setDropFrame(false);
+    timecode->setStartTimecode(0);
+    add_tape_track(clip, tape, 2, FRAME_RATE, MXF_DDEF_L(Timecode), timecode);
+
+    mxfUMID source_uid = tape->getPackageUID();
+    if (g_copy_position >= 0) {
+        SourcePackage *copied = add_source_package(clip, create_multiple_descriptor(clip));
+        add_tape_track(clip, copied, 1, ZERO_RATE, MXF_DDEF_L(Sound),
+                       create_source_clip(clip, source_uid, 1, g_copy_position));
+        source_uid = copied->getPackageUID();
+    }
+
+    vector<GenericTrack*> tracks = file_package->getTracks();
+    for (size_t i = 0; i < tracks.size(); i++) {
+        Track *track = dynamic_cast<Track*>(tracks[i]);
+        Sequence *sequence = track ? dynamic_cast<Sequence*>(track->getSequence()) : 0;
+        SourceClip *source_clip = sequence ? dynamic_cast<SourceClip*>(sequence->getStructuralComponents()[0]) : 0;
+        if (source_clip) {
+            source_clip->setSourcePackageID(source_uid);
+            source_clip->setSourceTrackID(1);
+            source_clip->setStartPosition(g_tape_position);
+        }
+    }
+}
+
+// The clip is read without the source timecode if what leads to the timecode is damaged
+static bool test_source_timecode()
+{
+    static const mxfRational no_rate = {1, 4095}; // less than one unit in a second
+    static const struct
+    {
+        int64_t position;
+        mxfRational rate;
+        int64_t copy_position;
+        int64_t timecode; // -1: there is none
+    } tests[] =
+    {
+        {250,           TAPE_RATE,  -1,     250},
+        {0,             TAPE_RATE,  -1,     0},
+        {INT64_MIN,     TAPE_RATE,  -1,     -1},    // 1 bit of position 0; ended the process
+        {250,           no_rate,    -1,     -1},
+        {0,             no_rate,    -1,     0},
+        {250,           ZERO_RATE,  -1,     -1},    // was timecode 0
+        {0,             TAPE_RATE,  0,      0},
+        {0,             TAPE_RATE,  7,      -1},
+    };
+
+    const string filename = "test_damaged_source_timecode.mxf";
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        g_tape_position = tests[i].position;
+        g_tape_rate = tests[i].rate;
+        g_copy_position = tests[i].copy_position;
+        CHECK(write_clip(filename, false, add_tape), "failed to write");
+        MXFFileReader reader;
+        if (!check_clip(filename, &reader))
+            return false;
+        CHECK(reader.HavePhysicalSourceTimecode() == (tests[i].timecode >= 0), "timecode %d is %s", (int)i,
+              tests[i].timecode >= 0 ? "missing" : "there");
+        if (tests[i].timecode >= 0) {
+            int64_t offset = reader.GetPhysicalSourceTimecode(0).GetOffset();
+            CHECK(offset == tests[i].timecode, "timecode %d is %" PRId64, (int)i, offset);
+        }
+    }
+    remove(filename.c_str());
+    return true;
+}
+
 // The essence is in other files
 static vector<string> g_external_files;
 
@@ -809,6 +953,33 @@ static bool test_zero_rate()
     catch (const BMXException&) { refused = true; }
     CHECK(refused, "a position is converted from rate 0/0");
     CHECK(convert_position(FRAME_RATE, 10, SAMPLING_RATE_48K, ROUND_AUTO) == 19200, "wrong position");
+    CHECK(convert_position(FRAME_RATE, -10, SAMPLING_RATE_48K, ROUND_AUTO) == -19200, "wrong negative position");
+
+    // -2^63 is its own negative and was converted without end
+    refused = false;
+    try { convert_position(FRAME_RATE, INT64_MIN, SAMPLING_RATE_48K, ROUND_AUTO); }
+    catch (const BMXException&) { refused = true; }
+    CHECK(refused, "position -2^63 is converted");
+    CHECK(convert_position(FRAME_RATE, INT64_MIN, FRAME_RATE, ROUND_AUTO) == INT64_MIN, "wrong position, same rate");
+
+    // the sampling rate and the frame rate are read from the file; the division ended the process on x86-64
+    mxfRational damaged_rate = {48000, 0};
+    vector<uint32_t> sequence;
+    CHECK(!get_sample_sequence(FRAME_RATE, damaged_rate, &sequence) && sequence.empty(), "sequence for 48000/0");
+    damaged_rate.numerator = 0;
+    damaged_rate.denominator = 1;
+    CHECK(!get_sample_sequence(damaged_rate, SAMPLING_RATE_48K, &sequence) && sequence.empty(), "sequence for 0/1");
+    CHECK(get_sample_sequence(FRAME_RATE, SAMPLING_RATE_48K, &sequence) && sequence.size() == 1 && sequence[0] == 1920,
+          "wrong sequence for 25/1 and 48000/1");
+
+    CHECK(get_rounded_tc_base(FRAME_RATE) == 25, "wrong timecode base");
+    mxfRational tc_rate = {30000, 1001};
+    CHECK(get_rounded_tc_base(tc_rate) == 30, "wrong timecode base for 30000/1001");
+    tc_rate.denominator = 0;
+    CHECK(get_rounded_tc_base(tc_rate) == 0, "wrong timecode base for 30000/0");
+    tc_rate.numerator = INT32_MAX; // 2^29 when rounded
+    tc_rate.denominator = 4;
+    CHECK(get_rounded_tc_base(tc_rate) == 0, "wrong timecode base for a large rate");
 
     // -2^31 has no positive value in 32 bits; the division by -1 that followed ends the process on x86
     for (int32_t i = 1; i <= 100; i++) {
@@ -1035,6 +1206,7 @@ static const Test TESTS[] =
     {"descriptor_circle",       test_descriptor_circle},
     {"descriptor_named_twice",  test_descriptor_named_twice},
     {"package_circle",          test_package_circle},
+    {"source_timecode",         test_source_timecode},
     {"external_files",          test_external_files},
     {"partition_circle",        test_partition_circle},
     {"skip",                    test_skip},
