@@ -1,0 +1,853 @@
+/*
+ * Copyright (C) 2026, Glookast LLC
+ * All Rights Reserved.
+ *
+ * Unit tests for reading damaged MXF files (GKX-1664)
+ *
+ * A damaged file must be refused with an error, or read without what is damaged. It must not end the process, hang it,
+ * be read past the end of a buffer or make the library allocate memory for a count or length that the file states and
+ * doesn't have. The tests write a clip, or a part of one, and damage it on purpose.
+ *
+ * Usage: test_damaged_files [<test name>]
+ * Some of the tests end or hang the process if a check is missing; the name selects one test.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#define __STDC_LIMIT_MACROS
+#define __STDC_FORMAT_MACROS
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+#include <bmx/BMXException.h>
+#include <bmx/ByteArray.h>
+#include <bmx/EssenceType.h>
+#include <bmx/Utils.h>
+#include <bmx/mxf_op1a/OP1AFile.h>
+#include <bmx/mxf_reader/FrameMetadataReader.h>
+#include <bmx/mxf_reader/IndexTableHelper.h>
+#include <bmx/mxf_reader/MXFFileReader.h>
+
+#include <libMXF++/MXF.h>
+
+#include <mxf/mxf_avid.h>
+#include <mxf/mxf_index_table.h>
+#include <mxf/mxf_labels_and_keys.h>
+#include <mxf/mxf_memory_file.h>
+
+using namespace std;
+using namespace bmx;
+using namespace mxfpp;
+
+
+static int test_count = 0;
+static int pass_count = 0;
+
+#define CHECK(cond, ...) \
+    do { if (!(cond)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); return false; } } while(0)
+
+
+// The largest block of memory allocated by C++ code; the libraries use the same operator new on Linux and macOS
+
+static size_t g_largest_new = 0;
+
+static void* counted_new(size_t size)
+{
+    if (size > g_largest_new)
+        g_largest_new = size;
+    void *result = malloc(size > 0 ? size : 1);
+    if (!result)
+        throw std::bad_alloc();
+    return result;
+}
+
+#if !defined(_WIN32)
+void* operator new(size_t size)               { return counted_new(size); }
+void* operator new[](size_t size)             { return counted_new(size); }
+void operator delete(void *p) noexcept        { free(p); }
+void operator delete[](void *p) noexcept      { free(p); }
+void operator delete(void *p, size_t) noexcept   { free(p); }
+void operator delete[](void *p, size_t) noexcept { free(p); }
+#endif
+
+static const size_t MB = 1024 * 1024;
+
+
+static const mxfRational FRAME_RATE = {25, 1};
+static const uint32_t FRAMES = 5;
+static const uint32_t SOUND_SAMPLES = 1920;
+
+
+typedef vector<unsigned char> Bytes;
+
+static void push8(Bytes *d, uint8_t v)   { d->push_back(v); }
+static void push16(Bytes *d, uint16_t v) { push8(d, (uint8_t)(v >> 8)); push8(d, (uint8_t)v); }
+static void push32(Bytes *d, uint32_t v) { push16(d, (uint16_t)(v >> 16)); push16(d, (uint16_t)v); }
+static void push_item(Bytes *d, uint16_t tag, const Bytes &value)
+{
+    push16(d, tag);
+    push16(d, (uint16_t)value.size());
+    d->insert(d->end(), value.begin(), value.end());
+}
+
+static void put(Bytes *d, size_t pos, uint64_t v, int size)
+{
+    for (int i = 0; i < size; i++)
+        (*d)[pos + i] = (unsigned char)(v >> (8 * (size - 1 - i)));
+}
+
+static uint64_t get(const Bytes &d, size_t pos, int size)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < size; i++)
+        v = (v << 8) | d[pos + i];
+    return v;
+}
+
+static bool read_file(const string &filename, Bytes *d)
+{
+    FILE *f = fopen(filename.c_str(), "rb");
+    CHECK(f, "failed to open %s", filename.c_str());
+    fseek(f, 0, SEEK_END);
+    d->resize((size_t)ftell(f));
+    fseek(f, 0, SEEK_SET);
+    size_t n = fread(&(*d)[0], 1, d->size(), f);
+    fclose(f);
+    CHECK(n == d->size(), "failed to read %s", filename.c_str());
+    return true;
+}
+
+static bool write_file(const string &filename, const Bytes &d)
+{
+    FILE *f = fopen(filename.c_str(), "wb");
+    CHECK(f, "failed to create %s", filename.c_str());
+    size_t n = fwrite(&d[0], 1, d.size(), f);
+    fclose(f);
+    CHECK(n == d.size(), "failed to write %s", filename.c_str());
+    return true;
+}
+
+struct KLV
+{
+    size_t key;
+    size_t value;
+    size_t len;
+};
+
+// The KLVs of a complete file
+static vector<KLV> get_klvs(const Bytes &d)
+{
+    vector<KLV> klvs;
+    size_t pos = 0;
+    while (pos + 17 <= d.size()) {
+        KLV klv;
+        klv.key = pos;
+        int llen = (d[pos + 16] & 0x80) ? (d[pos + 16] & 0x7f) : 0;
+        klv.len = (size_t)(llen ? get(d, pos + 17, llen) : d[pos + 16]);
+        klv.value = pos + 17 + llen;
+        klvs.push_back(klv);
+        pos = klv.value + klv.len;
+    }
+    return klvs;
+}
+
+static bool have_key(const Bytes &d, const KLV &klv, const mxfKey *key)
+{
+    // ignoring the registry version byte
+    const unsigned char *k = (const unsigned char*)key;
+    return memcmp(&d[klv.key], k, 7) == 0 && memcmp(&d[klv.key + 8], k + 8, 8) == 0;
+}
+
+// A reader for bytes in memory
+class MemFile
+{
+public:
+    MemFile(const Bytes &d) : bytes(d), mem(0), file(0)
+    {
+        if (!mxf_mem_file_open_read(&bytes[0], (int64_t)bytes.size(), 0, &mem))
+            throw false;
+        file = new File(mxf_mem_file_get_file(mem));
+    }
+    ~MemFile() { delete file; }
+
+    Bytes bytes;
+    MXFMemoryFile *mem;
+    File *file;
+};
+
+typedef void (*edit_metadata)(OP1AFile *clip);
+
+// A clip of 2 sound tracks, which have a multiple descriptor, and optionally a picture track
+static bool write_clip(const string &filename, bool picture, edit_metadata edit, int64_t partition_interval = 0)
+{
+    OP1AFile clip(OP1A_DEFAULT_FLAVOUR, File::openNew(filename), FRAME_RATE);
+    if (partition_interval > 0)
+        clip.SetPartitionInterval(partition_interval);
+
+    OP1ATrack *picture_track = picture ? clip.CreateTrack(UNC_SD) : 0;
+    OP1ATrack *sound_tracks[2];
+    for (int i = 0; i < 2; i++)
+        sound_tracks[i] = clip.CreateTrack(WAVE_PCM);
+
+    clip.PrepareHeaderMetadata();
+    if (edit)
+        edit(&clip);
+    clip.PrepareWrite();
+
+    Bytes picture_frame(picture ? picture_track->GetSampleSize() : 1, 0x80);
+    Bytes sound(SOUND_SAMPLES * 2);
+    for (uint32_t frame = 0; frame < FRAMES; frame++) {
+        if (picture)
+            picture_track->WriteSamples(&picture_frame[0], (uint32_t)picture_frame.size(), 1);
+        for (int i = 0; i < 2; i++) {
+            memset(&sound[0], (int)(16 * i + frame + 1), sound.size());
+            sound_tracks[i]->WriteSamples(&sound[0], (uint32_t)sound.size(), SOUND_SAMPLES);
+        }
+    }
+
+    clip.CompleteWrite();
+    return true;
+}
+
+// Reads the sound of a clip and compares it with what was written
+static bool check_clip(const string &filename, MXFFileReader *reader)
+{
+    CHECK(reader->Open(filename) == MXFFileReader::MXF_RESULT_SUCCESS, "clip is refused");
+    CHECK(reader->GetNumTrackReaders() == 2, "clip has %d tracks", (int)reader->GetNumTrackReaders());
+    CHECK(reader->GetDuration() == FRAMES, "clip has duration %d", (int)reader->GetDuration());
+    for (uint32_t frame = 0; frame < FRAMES; frame++) {
+        CHECK(reader->Read(1) == 1, "failed to read frame %u", frame);
+        for (int i = 0; i < 2; i++) {
+            unique_ptr<Frame> f(reader->GetTrackReader(i)->GetFrameBuffer()->GetLastFrame(true));
+            CHECK(f.get() && f->GetSize() == SOUND_SAMPLES * 2, "track %d frame %u has the wrong size", i, frame);
+            CHECK(f->GetBytes()[0] == 16 * i + frame + 1, "track %d frame %u has the wrong content", i, frame);
+        }
+    }
+    return true;
+}
+
+
+// ---- items and arrays
+
+static const mxfKey ARRAY_KEY = MXF_ITEM_K(MultipleDescriptor, SubDescriptorUIDs);
+
+// A metadata set with one item that is set to the bytes given
+class ItemSet
+{
+public:
+    ItemSet(const mxfKey *set_key) : header(&data_model), set(0)
+    {
+        if (!mxf_create_set(header.getCHeaderMetadata(), set_key, &set))
+            throw false;
+    }
+    bool Set(const mxfKey *item_key, const Bytes &value)
+    {
+        return mxf_set_item(set, item_key, &value[0], (uint16_t)value.size()) != 0;
+    }
+
+    DataModel data_model;
+    HeaderMetadata header;
+    MXFMetadataSet *set;
+};
+
+class TestMetadataSet : public MetadataSet
+{
+public:
+    TestMetadataSet(ItemSet *s) : MetadataSet(&s->header, s->set) {}
+};
+
+static Bytes make_array(uint32_t count, uint32_t element_len, size_t element_bytes)
+{
+    Bytes d;
+    push32(&d, count);
+    push32(&d, element_len);
+    for (size_t i = 0; i < element_bytes; i++)
+        push8(&d, (uint8_t)(i + 1));
+    return d;
+}
+
+static bool test_array_count()
+{
+    ItemSet s(&MXF_SET_K(MultipleDescriptor));
+    uint32_t count, element_len;
+    uint8_t *element;
+    MXFArrayItemIterator iter;
+
+    // a correct array, and one with bytes after the elements
+    for (int extra = 0; extra < 2; extra++) {
+        CHECK(s.Set(&ARRAY_KEY, make_array(2, 16, 32 + 5 * extra)), "set failed");
+        CHECK(mxf_get_array_item_count(s.set, &ARRAY_KEY, &count) && count == 2, "correct array has count %u", count);
+        CHECK(mxf_get_array_item_element(s.set, &ARRAY_KEY, 1, &element) && element[0] == 17, "wrong element");
+        CHECK(!mxf_get_array_item_element(s.set, &ARRAY_KEY, 2, &element), "got an element after the last one");
+    }
+
+    // an empty array, with any element length
+    CHECK(s.Set(&ARRAY_KEY, make_array(0, 0, 0)), "set failed");
+    CHECK(mxf_get_array_item_count(s.set, &ARRAY_KEY, &count) && count == 0, "empty array is refused");
+
+    // the count is larger than the item; count * length is also more than 32 bits
+    static const uint32_t counts[] = {3, 0x10000002, 0xffffffff};
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(s.Set(&ARRAY_KEY, make_array(counts[i], 16, 32 + 15)), "set failed");
+        CHECK(mxf_get_array_item_count(s.set, &ARRAY_KEY, &count) && count == 2, "count %u is returned", count);
+        CHECK(mxf_get_array_item_element(s.set, &ARRAY_KEY, 1, &element) && element[0] == 17, "wrong element");
+        CHECK(!mxf_get_array_item_element(s.set, &ARRAY_KEY, 2, &element), "got an element behind the item");
+
+        CHECK(mxf_initialise_array_item_iterator(s.set, &ARRAY_KEY, &iter), "no iterator");
+        uint32_t steps = 0;
+        while (steps < 10 && mxf_next_array_item_element(&iter, &element, &element_len))
+            steps++;
+        CHECK(steps == 2, "iterator returned %u elements", steps);
+    }
+
+    // not one element is there
+    CHECK(s.Set(&ARRAY_KEY, make_array(1, 16, 15)), "set failed");
+    CHECK(!mxf_get_array_item_count(s.set, &ARRAY_KEY, &count), "array without an element is accepted");
+    CHECK(!mxf_initialise_array_item_iterator(s.set, &ARRAY_KEY, &iter), "iterator for no element");
+    CHECK(s.Set(&ARRAY_KEY, make_array(4, 0, 32)), "set failed");
+    CHECK(!mxf_get_array_item_count(s.set, &ARRAY_KEY, &count), "element length 0 is accepted");
+    return true;
+}
+
+// The typed array functions of libMXF++ read what is there
+static bool test_typed_array()
+{
+    ItemSet s(&MXF_SET_K(RGBAEssenceDescriptor));
+    const mxfKey *key = &MXF_ITEM_K(GenericPictureEssenceDescriptor, VideoLineMap);
+    CHECK(s.Set(key, make_array(0x40000001, 4, 8)), "set failed");
+    TestMetadataSet set(&s);
+    g_largest_new = 0;
+    vector<int32_t> v = set.getInt32ArrayItem(key);
+    CHECK(v.size() == 2 && v[0] == 0x01020304 && v[1] == 0x05060708, "%d elements", (int)v.size());
+    CHECK(g_largest_new < MB, "allocated %u bytes", (unsigned int)g_largest_new);
+
+    // a wrong element length is refused as before
+    CHECK(s.Set(key, make_array(2, 3, 8)), "set failed");
+    bool refused = false;
+    try { set.getInt32ArrayItem(key); }
+    catch (const MXFException&) { refused = true; }
+    CHECK(refused, "wrong element length is accepted");
+    return true;
+}
+
+// A string without a terminator that has the maximum item size
+static bool test_long_string()
+{
+    Bytes d(65535, 'a');
+    CHECK(mxf_get_utf8string_size(&d[0], 65535) == 65535, "utf8 size %u", mxf_get_utf8string_size(&d[0], 65535));
+    CHECK(mxf_get_iso7string_size(&d[0], 65535) == 65535, "iso7 size %u", mxf_get_iso7string_size(&d[0], 65535));
+    vector<char> s(65536, 'x');
+    mxf_get_utf8string(&d[0], 65535, &s[0]);
+    CHECK(strlen(&s[0]) == 65534 && s[65535] == 'x', "utf8 string has length %d", (int)strlen(&s[0]));
+    s.assign(65536, 'x');
+    mxf_get_iso7string(&d[0], 65535, &s[0]);
+    CHECK(strlen(&s[0]) == 65534 && s[65535] == 'x', "iso7 string has length %d", (int)strlen(&s[0]));
+
+    CHECK(mxf_get_utf8string_size(&d[0], 65534) == 65535, "utf8 size of a 65534 character string");
+    CHECK(mxf_get_iso7string_size(&d[0], 10) == 11, "iso7 size of a 10 character string");
+    return true;
+}
+
+static bool test_j2k_ext_capabilities()
+{
+    Bytes d(8, 0);
+    mxfJ2KExtendedCapabilities result;
+    CHECK(!mxf_get_j2k_ext_capabilities(&d[0], 3, &result), "capabilities of 3 bytes are accepted");
+    CHECK(mxf_get_j2k_ext_capabilities(&d[0], 4, &result), "capabilities of 4 bytes are refused");
+    return true;
+}
+
+// The error for an item that is not there named the item with a line number that was used as a pointer
+static bool test_missing_item()
+{
+    ItemSet s(&MXF_SET_K(MultipleDescriptor));
+    TestMetadataSet set(&s);
+    string message;
+    try { set.getRawBytesItem(&ARRAY_KEY); }
+    catch (const MXFException &ex) { message = ex.getMessage(); }
+    CHECK(message.find("06 0e 2b 34") != string::npos || message.find("060e2b34") != string::npos,
+          "message is '%s'", message.c_str());
+    return true;
+}
+
+// An instance UID item of 8 bytes, followed by an item of 4 bytes, in a set that has a correct length
+static bool test_short_instance_uid()
+{
+    const string filename = "test_damaged_short_uid.mxf";
+    Bytes d;
+    CHECK(write_clip(filename, false, 0) && read_file(filename, &d), "failed to write");
+    MXFFileReader undamaged;
+    if (!check_clip(filename, &undamaged))
+        return false;
+
+    int damaged = 0;
+    vector<KLV> klvs = get_klvs(d);
+    for (size_t i = 0; i < klvs.size(); i++) {
+        if (!have_key(d, klvs[i], &MXF_SET_K(Identification)))
+            continue;
+        size_t pos = klvs[i].value;
+        while (pos + 4 <= klvs[i].value + klvs[i].len) {
+            if (get(d, pos, 2) == 0x3c0a && get(d, pos + 2, 2) == 16) {
+                put(&d, pos + 2, 8, 2);
+                put(&d, pos + 12, 0x3c0a0004, 4);
+                damaged++;
+                break;
+            }
+            pos += 4 + (size_t)get(d, pos + 2, 2);
+        }
+    }
+    CHECK(damaged > 0, "no set was damaged");
+    CHECK(write_file(filename, d), "failed to write");
+
+    MXFFileReader reader;
+    CHECK(reader.Open(filename) != MXFFileReader::MXF_RESULT_SUCCESS, "a set with half an instance UID is accepted");
+    remove(filename.c_str());
+    return true;
+}
+
+
+// ---- index table segments
+
+struct EntryCount
+{
+    uint32_t delta;
+    uint32_t index;
+};
+
+static int count_delta_entry(void *data, uint32_t, MXFIndexTableSegment*, int8_t, uint8_t, uint32_t)
+{
+    return ++((EntryCount*)data)->delta < 1000;
+}
+
+static int count_index_entry(void *data, uint32_t, MXFIndexTableSegment*, int8_t, int8_t, uint8_t, uint64_t, uint32_t*,
+                             mxfRational*)
+{
+    return ++((EntryCount*)data)->index < 1000;
+}
+
+static bool read_segment(const Bytes &segment, bool avid, EntryCount *count)
+{
+    Bytes d = segment;
+    size_t len = d.size();
+    d.resize(len + 65536, 0); // what follows can be read as entries
+    MemFile f(d);
+    MXFIndexTableSegment *result = 0;
+    memset(count, 0, sizeof(*count));
+    int ok;
+    if (avid)
+        ok = mxf_avid_read_index_table_segment_2(f.file->getCFile(), len, count_delta_entry, count, count_index_entry,
+                                                 count, &result);
+    else
+        ok = mxf_read_index_table_segment_2(f.file->getCFile(), len, count_delta_entry, count, count_index_entry,
+                                            count, &result);
+    if (ok)
+        mxf_free_index_table_segment(&result);
+    return ok != 0;
+}
+
+static Bytes make_index_entries(uint32_t count, uint32_t entry_len, uint32_t num_held)
+{
+    Bytes d;
+    push32(&d, count);
+    push32(&d, entry_len);
+    d.resize(8 + (size_t)num_held * entry_len, 0);
+    return d;
+}
+
+static bool test_index_entry_count()
+{
+    EntryCount count;
+    for (int avid = 0; avid < 2; avid++) {
+        const char *name = avid ? "avid" : "standard";
+        Bytes d;
+        push_item(&d, 0x3f0a, make_index_entries(3, 11, 3));
+        CHECK(read_segment(d, avid != 0, &count) && count.index == 3, "%s: correct entries are refused", name);
+
+        // the size of the entries is 11 in 32 bits
+        d.clear();
+        push_item(&d, 0x3f0a, make_index_entries(0xba2e8ba4, 11, 1));
+        put(&d, 2, 8 + (uint32_t)(0xba2e8ba4u * 11u), 2);
+        CHECK(!read_segment(d, avid != 0, &count), "%s: 0xba2e8ba4 entries are accepted", name);
+        CHECK(count.index == 0, "%s: %u entries were read for a false count", name, count.index);
+
+        // more entries than there is segment
+        d.clear();
+        push_item(&d, 0x3f0a, make_index_entries(500, 11, 2));
+        CHECK(!read_segment(d, avid != 0, &count), "%s: 500 entries are accepted", name);
+        CHECK(count.index == 0, "%s: %u entries were read for a false count", name, count.index);
+
+        // an entry that is shorter than what is read for it
+        d.clear();
+        push_item(&d, 0x3f0a, make_index_entries(2, 4, 2));
+        CHECK(!read_segment(d, avid != 0, &count), "%s: entry length 4 is accepted", name);
+        CHECK(count.index == 0, "%s: %u entries of length 4 were read", name, count.index);
+
+        // delta entries; 0x2aaaaaab * 6 is 2 in 32 bits
+        d.clear();
+        push_item(&d, 0x3f09, make_index_entries(2, 6, 2));
+        CHECK(read_segment(d, avid != 0, &count) && count.delta == 2, "%s: correct delta entries are refused", name);
+        d.clear();
+        Bytes delta = make_index_entries(0x2aaaaaab, 6, 0);
+        delta.resize(8 + 2);
+        push_item(&d, 0x3f09, delta);
+        CHECK(!read_segment(d, avid != 0, &count), "%s: 0x2aaaaaab delta entries are accepted", name);
+        CHECK(count.delta == 0, "%s: %u delta entries were read for a false count", name, count.delta);
+    }
+    return true;
+}
+
+// Memory is allocated for entries that are there and not for the number the file states
+static bool test_append_index_entries()
+{
+    static const uint32_t ENTRIES = 200000;
+    // 11 bytes for each of 0x1745d175 entries is 7 bytes in 32 bits
+    static const uint32_t stated[] = {ENTRIES, 0x1745d175, 0xffffffff};
+    for (int i = 0; i < 3; i++) {
+        IndexTableHelperSegment segment;
+        segment.setIndexStartPosition(0);
+        segment.setIndexDuration(ENTRIES);
+        g_largest_new = 0;
+        segment.AppendIndexEntry(stated[i], 1, -1, 0x80, 0);
+        CHECK(g_largest_new < 4 * MB, "allocated %.0f bytes for 1 of %u entries", (double)g_largest_new, stated[i]);
+        for (uint32_t e = 1; e < ENTRIES; e++)
+            segment.AppendIndexEntry(stated[i], (int8_t)(e % 100), (int8_t)-(int)(e % 50), (uint8_t)e, (int64_t)e * 1000);
+        CHECK(g_largest_new < 8 * MB, "allocated %.0f bytes for %u entries", (double)g_largest_new, ENTRIES);
+        for (uint32_t e = 1; e < ENTRIES; e++) {
+            int8_t temporal_offset, key_frame_offset;
+            uint8_t flags;
+            int64_t offset;
+            CHECK(segment.GetEditUnit(e, &temporal_offset, &key_frame_offset, &flags, &offset) == 0 &&
+                      temporal_offset == (int8_t)(e % 100) && key_frame_offset == (int8_t)-(int)(e % 50) &&
+                      flags == (uint8_t)e && offset == (int64_t)e * 1000,
+                  "entry %u is not what was appended", e);
+        }
+        CHECK(segment.CanAppendIndexEntry() == (stated[i] > ENTRIES), "the number of entries is not kept");
+
+        IndexTableHelperSegment copy;
+        copy.CopyIndexEntries(&segment, ENTRIES);
+        CHECK(!copy.CanAppendIndexEntry(), "an entry can be appended to a complete copy");
+    }
+    return true;
+}
+
+
+// ---- references
+
+static const int LEVELS = 30;
+
+static GenericDescriptor* get_file_descriptor(OP1AFile *clip)
+{
+    vector<SourcePackage*> packages = clip->GetHeaderMetadata()->getPreface()->findFileSourcePackages();
+    return packages[0]->getDescriptor();
+}
+
+static void add_descriptor_to_itself(OP1AFile *clip)
+{
+    MultipleDescriptor *desc = dynamic_cast<MultipleDescriptor*>(get_file_descriptor(clip));
+    desc->appendSubDescriptorUIDs(desc);
+}
+
+static MultipleDescriptor* create_multiple_descriptor(OP1AFile *clip)
+{
+    MultipleDescriptor *desc = new MultipleDescriptor(clip->GetHeaderMetadata());
+    desc->setSampleRate(FRAME_RATE);
+    desc->setEssenceContainer(MXF_EC_L(MultipleWrappings));
+    return desc;
+}
+
+// each level names the next level twice, and the last level names a sound descriptor or the first level
+static void add_levels(OP1AFile *clip, bool circle)
+{
+    MultipleDescriptor *top = dynamic_cast<MultipleDescriptor*>(get_file_descriptor(clip));
+    MultipleDescriptor *last = top;
+    GenericDescriptor *sound = top->getSubDescriptorUIDs()[0];
+    for (int i = 0; i < LEVELS; i++) {
+        MultipleDescriptor *next = create_multiple_descriptor(clip);
+        last->appendSubDescriptorUIDs(next);
+        if (!circle)
+            last->appendSubDescriptorUIDs(next);
+        last = next;
+    }
+    last->appendSubDescriptorUIDs(circle ? top : sound);
+}
+
+static void add_levels_named_twice(OP1AFile *clip) { add_levels(clip, false); }
+static void add_levels_in_circle(OP1AFile *clip)   { add_levels(clip, true); }
+
+static bool test_descriptor_circle()
+{
+    const string filename = "test_damaged_descriptor_circle.mxf";
+    CHECK(write_clip(filename, false, add_descriptor_to_itself), "failed to write");
+    MXFFileReader reader;
+    MXFFileReader::OpenResult result = reader.Open(filename);
+    CHECK(result == MXFFileReader::MXF_RESULT_INVALID_FILE, "a descriptor in itself has result %d", (int)result);
+
+    CHECK(write_clip(filename, false, add_levels_in_circle), "failed to write");
+    MXFFileReader reader2;
+    result = reader2.Open(filename);
+    CHECK(result == MXFFileReader::MXF_RESULT_INVALID_FILE, "a circle of descriptors has result %d", (int)result);
+    remove(filename.c_str());
+    return true;
+}
+
+// a set that is referenced twice is not an error; 30 levels of it are 2^30 steps
+static bool test_descriptor_named_twice()
+{
+    const string filename = "test_damaged_descriptor_twice.mxf";
+    CHECK(write_clip(filename, false, add_levels_named_twice), "failed to write");
+    MXFFileReader reader;
+    if (!check_clip(filename, &reader))
+        return false;
+    remove(filename.c_str());
+    return true;
+}
+
+// the source clip of a file source package that refers to its own track, one frame later
+static void refer_to_itself(OP1AFile *clip)
+{
+    SourcePackage *package = clip->GetHeaderMetadata()->getPreface()->findFileSourcePackages()[0];
+    vector<GenericTrack*> tracks = package->getTracks();
+    for (size_t i = 0; i < tracks.size(); i++) {
+        Track *track = dynamic_cast<Track*>(tracks[i]);
+        Sequence *sequence = track ? dynamic_cast<Sequence*>(track->getSequence()) : 0;
+        if (!sequence)
+            continue;
+        vector<StructuralComponent*> components = sequence->getStructuralComponents();
+        for (size_t c = 0; c < components.size(); c++) {
+            SourceClip *source_clip = dynamic_cast<SourceClip*>(components[c]);
+            if (source_clip) {
+                source_clip->setSourcePackageID(package->getPackageUID());
+                source_clip->setSourceTrackID(track->getTrackID());
+                source_clip->setStartPosition(1);
+            }
+        }
+    }
+}
+
+static bool test_package_circle()
+{
+    const string filename = "test_damaged_package_circle.mxf";
+    CHECK(write_clip(filename, false, refer_to_itself), "failed to write");
+    MXFFileReader reader;
+    if (!check_clip(filename, &reader))
+        return false;
+    CHECK(!reader.HavePhysicalSourceTimecode(), "a physical source package was found");
+    remove(filename.c_str());
+    return true;
+}
+
+// Partition packs that state each other as the previous partition, in a file without a random index pack
+static bool test_partition_circle()
+{
+    const string filename = "test_damaged_partition_circle.mxf";
+    Bytes d;
+    CHECK(write_clip(filename, true, 0, 1) && read_file(filename, &d), "failed to write");
+
+    vector<KLV> klvs = get_klvs(d);
+    vector<KLV> partitions;
+    for (size_t i = 0; i < klvs.size(); i++) {
+        mxfKey key;
+        memcpy(&key, &d[klvs[i].key], 16);
+        if (mxf_is_partition_pack(&key))
+            partitions.push_back(klvs[i]);
+    }
+    CHECK(partitions.size() >= 4, "%d partitions", (int)partitions.size());
+    CHECK(d[klvs.back().key + 13] == 0x11, "no random index pack");
+    d.resize(klvs.back().key);
+    CHECK(write_file(filename, d), "failed to write");
+    {
+        unique_ptr<File> file(File::openRead(filename));
+        CHECK(file->readPartitions() && file->getPartitions().size() == partitions.size(),
+              "partitions of a file without a random index pack are not read");
+    }
+
+    // ThisPartition is at offset 8 and PreviousPartition at offset 16
+    // the footer refers to partition 2, 2 refers to 1 and 1 refers to 2; 1 states a position after 2
+    uint64_t pos_1 = partitions[1].key, pos_2 = partitions[2].key;
+    put(&d, partitions.back().value + 16, pos_2, 8);
+    put(&d, partitions[2].value + 16, pos_1, 8);
+    put(&d, partitions[1].value + 8, pos_2 + 1, 8);
+    put(&d, partitions[1].value + 16, pos_2, 8);
+    CHECK(write_file(filename, d), "failed to write");
+    {
+        unique_ptr<File> file(File::openRead(filename));
+        CHECK(!file->readPartitions(), "partitions that refer to each other are accepted");
+    }
+    remove(filename.c_str());
+    return true;
+}
+
+
+// ---- lengths
+
+static bool test_skip()
+{
+    MemFile f(Bytes(1000, 0));
+    f.file->seek(500, SEEK_SET);
+    CHECK(!mxf_skip(f.file->getCFile(), (uint64_t)0 - 20), "a length of 2^64 - 20 is skipped");
+    CHECK(f.file->tell() == 500, "file position is %d", (int)f.file->tell());
+    CHECK(mxf_skip(f.file->getCFile(), 20) && f.file->tell() == 520, "20 bytes are not skipped");
+    return true;
+}
+
+static bool test_byte_array()
+{
+    bmx::ByteArray a;
+    a.Grow(100);
+    a.SetSize(100);
+    bool refused = false;
+    try { a.Grow(UINT32_MAX - 50); }
+    catch (const BMXException&) { refused = true; }
+    CHECK(refused, "a size of 2^32 + 49 is accepted with %u bytes allocated", a.GetAllocatedSize());
+    a.Grow(200);
+    CHECK(a.GetAllocatedSize() >= 300, "%u bytes allocated for 300", a.GetAllocatedSize());
+    return true;
+}
+
+static bool test_zero_rate()
+{
+    bool refused = false;
+    try { convert_position(ZERO_RATIONAL, 10, FRAME_RATE, ROUND_AUTO); }
+    catch (const BMXException&) { refused = true; }
+    CHECK(refused, "a position is converted from rate 0/0");
+    CHECK(convert_position(FRAME_RATE, 10, SAMPLING_RATE_48K, ROUND_AUTO) == 19200, "wrong position");
+    return true;
+}
+
+// A picture element that states 3 GB, in a file without an index table
+static bool test_element_length()
+{
+    const string filename = "test_damaged_element_length.mxf";
+    Bytes d;
+    CHECK(write_clip(filename, true, 0) && read_file(filename, &d), "failed to write");
+    vector<KLV> klvs = get_klvs(d);
+    int elements = 0;
+    for (size_t i = 0; i < klvs.size(); i++) {
+        mxfKey key;
+        memcpy(&key, &d[klvs[i].key], 16);
+        if (mxf_is_index_table_segment(&key)) {
+            d[klvs[i].key + 15] = 0x7f; // an unknown KLV
+        } else if (mxf_is_gc_essence_element(&key) && key.octet12 == 0x15) {
+            CHECK(d[klvs[i].key + 16] == 0x87 || d[klvs[i].key + 16] == 0x83, "length size 0x%02x", d[klvs[i].key + 16]);
+            if (d[klvs[i].key + 16] == 0x87) {
+                put(&d, klvs[i].key + 17, 0xc0000000, 7);
+                elements++;
+            }
+        }
+    }
+    if (elements == 0) {
+        // a 4 byte length can't be stated, so the first element's length is written over its first bytes
+        for (size_t i = 0; i < klvs.size() && elements == 0; i++) {
+            mxfKey key;
+            memcpy(&key, &d[klvs[i].key], 16);
+            if (mxf_is_gc_essence_element(&key) && key.octet12 == 0x15) {
+                d[klvs[i].key + 16] = 0x84;
+                put(&d, klvs[i].key + 17, 0xc0000000, 4);
+                elements++;
+            }
+        }
+    }
+    CHECK(elements > 0, "no element was damaged");
+    CHECK(write_file(filename, d), "failed to write");
+
+    g_largest_new = 0;
+    MXFFileReader reader;
+    bool refused = reader.Open(filename) != MXFFileReader::MXF_RESULT_SUCCESS;
+    if (!refused) {
+        try { refused = (reader.Read(1) != 1); }
+        catch (const BMXException&) { refused = true; }
+    }
+    CHECK(refused, "an element of 3 GB is read");
+    CHECK(g_largest_new < 64 * MB, "allocated %.0f bytes", (double)g_largest_new);
+    remove(filename.c_str());
+    return true;
+}
+
+static bool test_system_item_array()
+{
+    static const mxfKey key = MXF_SS1_ELEMENT_KEY(0x01, 0x00);
+    for (int i = 0; i < 2; i++) {
+        uint32_t stated = (i == 0 ? 2 : 0x20000002); // 8 * 0x20000002 is 16 in 32 bits
+        Bytes d;
+        push16(&d, 0x0102);
+        push16(&d, 8 + 16);
+        push32(&d, stated);
+        push32(&d, 8);
+        size_t len = d.size() + 16;
+        d.resize(4 * MB, 0);
+        MemFile f(d);
+        SystemScheme1Reader reader(f.file, FRAME_RATE, false);
+        g_largest_new = 0;
+        bool refused = false;
+        try { CHECK(reader.ProcessFrameMetadata(&key, len), "not a system scheme 1 element"); }
+        catch (const BMXException&) { refused = true; }
+        CHECK(refused == (i == 1), "%u timecodes are %s", stated, refused ? "refused" : "accepted");
+        CHECK(g_largest_new < MB, "allocated %u bytes for %u timecodes", (unsigned int)g_largest_new, stated);
+    }
+    return true;
+}
+
+
+struct Test
+{
+    const char *name;
+    bool (*run)();
+};
+
+static const Test TESTS[] =
+{
+    {"array_count",             test_array_count},
+    {"typed_array",             test_typed_array},
+    {"long_string",             test_long_string},
+    {"j2k_ext_capabilities",    test_j2k_ext_capabilities},
+    {"missing_item",            test_missing_item},
+    {"short_instance_uid",      test_short_instance_uid},
+    {"index_entry_count",       test_index_entry_count},
+    {"append_index_entries",    test_append_index_entries},
+    {"descriptor_circle",       test_descriptor_circle},
+    {"descriptor_named_twice",  test_descriptor_named_twice},
+    {"package_circle",          test_package_circle},
+    {"partition_circle",        test_partition_circle},
+    {"skip",                    test_skip},
+    {"byte_array",              test_byte_array},
+    {"zero_rate",               test_zero_rate},
+    {"element_length",          test_element_length},
+    {"system_item_array",       test_system_item_array},
+};
+
+int main(int argc, const char **argv)
+{
+    printf("Damaged file tests\n");
+    for (size_t i = 0; i < sizeof(TESTS) / sizeof(TESTS[0]); i++) {
+        if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0)
+            continue;
+        test_count++;
+        printf("  TEST: %s ... ", TESTS[i].name);
+        fflush(stdout);
+        bool passed = false;
+        try {
+            passed = TESTS[i].run();
+        } catch (const BMXException &ex) {
+            printf("FAIL: BMX exception: %s\n", ex.what());
+        } catch (const MXFException &ex) {
+            printf("FAIL: MXF exception: %s\n", ex.getMessage().c_str());
+        } catch (...) {
+            printf("FAIL: unknown exception\n");
+        }
+        if (passed) {
+            pass_count++;
+            printf("PASS\n");
+        }
+        fflush(stdout);
+    }
+    printf("%d of %d tests passed\n", pass_count, test_count);
+    return (test_count > 0 && pass_count == test_count) ? 0 : 1;
+}
