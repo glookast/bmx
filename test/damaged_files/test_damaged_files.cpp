@@ -834,12 +834,10 @@ static bool test_element_length()
 
     g_largest_new = 0;
     MXFFileReader reader;
-    bool refused = reader.Open(filename) != MXFFileReader::MXF_RESULT_SUCCESS;
-    if (!refused) {
-        try { refused = (reader.Read(1) != 1); }
-        catch (const BMXException&) { refused = true; }
-    }
-    CHECK(refused, "an element of 3 GB is read");
+    CHECK(reader.Open(filename) == MXFFileReader::MXF_RESULT_SUCCESS, "clip is refused");
+    CHECK(reader.Read(1) != 1 && reader.ReadError(), "an element of 3 GB is read");
+    CHECK(reader.ReadErrorMessage().find("exceeds the file size") != string::npos, "error message is '%s'",
+          reader.ReadErrorMessage().c_str());
     CHECK(g_largest_new < 64 * MB, "allocated %.0f bytes", (double)g_largest_new);
     remove(filename.c_str());
     return true;

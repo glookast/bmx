@@ -503,7 +503,8 @@ bool EssenceReader::IsComplete() const
 void EssenceReader::CheckDataAvailable(int64_t size)
 {
     // Memory is allocated for the size that the file states before the data is read. A large size is therefore compared
-    // with what is left in the file; a read of data that isn't there fails in any case.
+    // with what is left in the file; a read of data that isn't there fails in any case. It is not logged, because it is
+    // not an error for the last frame of a file that is still being written; Read() keeps the message.
     if (size < LARGE_ELEMENT_SIZE || !mFile->isSeekable())
         return;
 
@@ -511,9 +512,11 @@ void EssenceReader::CheckDataAvailable(int64_t size)
     if (file_size < 0)
         return;
 
-    BMX_CHECK_M(size <= file_size - mFile->tell(),
-                ("Essence data size %" PRId64 " at file position %" PRId64 " exceeds the file size %" PRId64,
-                 size, mFile->tell(), file_size));
+    int64_t file_position = mFile->tell();
+    if (size > file_size - file_position) {
+        throw BMXException("Essence data size %" PRId64 " at file position %" PRId64 " exceeds the file size %" PRId64,
+                           size, file_position, file_size);
+    }
 }
 
 uint32_t EssenceReader::ReadClipWrappedSamples(uint32_t num_samples)
