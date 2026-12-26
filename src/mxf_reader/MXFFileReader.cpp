@@ -173,6 +173,7 @@ MXFFileReader::MXFFileReader()
 
     mPackageResolver = new DefaultMXFPackageResolver();
     mOwnPackageResolver = true;
+    mReferencingReader = 0;
 
     mFileFactory = new DefaultMXFFileFactory();
     mOwnFilefactory = true;

@@ -19,6 +19,7 @@
 #define __STDC_LIMIT_MACROS
 #define __STDC_FORMAT_MACROS
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include <bmx/BMXException.h>
 #include <bmx/ByteArray.h>
 #include <bmx/EssenceType.h>
+#include <bmx/Logging.h>
 #include <bmx/Utils.h>
 #include <bmx/mxf_op1a/OP1AFile.h>
 #include <bmx/mxf_reader/FrameMetadataReader.h>
@@ -185,12 +187,17 @@ public:
 
 typedef void (*edit_metadata)(OP1AFile *clip);
 
+// the file source package UID of the next clips, if it is not null
+static mxfUMID g_file_package_uid = g_Null_UMID;
+
 // A clip of 2 sound tracks, which have a multiple descriptor, and optionally a picture track
 static bool write_clip(const string &filename, bool picture, edit_metadata edit, int64_t partition_interval = 0)
 {
     OP1AFile clip(OP1A_DEFAULT_FLAVOUR, File::openNew(filename), FRAME_RATE);
     if (partition_interval > 0)
         clip.SetPartitionInterval(partition_interval);
+    if (!mxf_equals_umid(&g_file_package_uid, &g_Null_UMID))
+        clip.SetFileSourcePackageUID(g_file_package_uid);
 
     OP1ATrack *picture_track = picture ? clip.CreateTrack(UNC_SD) : 0;
     OP1ATrack *sound_tracks[2];
@@ -358,9 +365,10 @@ static bool test_long_string()
 
 static bool test_j2k_ext_capabilities()
 {
-    Bytes d(8, 0);
+    Bytes d(3, 0); // a memory checker sees a 4th byte that is read
     mxfJ2KExtendedCapabilities result;
     CHECK(!mxf_get_j2k_ext_capabilities(&d[0], 3, &result), "capabilities of 3 bytes are accepted");
+    d.resize(4, 0);
     CHECK(mxf_get_j2k_ext_capabilities(&d[0], 4, &result), "capabilities of 4 bytes are refused");
     return true;
 }
@@ -644,6 +652,72 @@ static bool test_package_circle()
     return true;
 }
 
+// The essence is in other files
+static vector<string> g_external_files;
+
+static void make_external(OP1AFile *clip)
+{
+    ContentStorage *storage = clip->GetHeaderMetadata()->getPreface()->getContentStorage();
+    storage->getEssenceContainerData()[0]->setBodySID(0);
+    for (size_t i = 0; i < g_external_files.size(); i++) {
+        NetworkLocator *locator = new NetworkLocator(clip->GetHeaderMetadata());
+        locator->setURLString(g_external_files[i]);
+        get_file_descriptor(clip)->appendLocators(locator);
+    }
+}
+
+static int g_external_warnings = 0;
+
+static void count_external_warnings(LogLevel level, const char*, const char *format, va_list)
+{
+    if (level == WARN_LOG && strstr(format, "external MXF file"))
+        g_external_warnings++;
+}
+
+static bool write_external_clip(const string &filename, const string &external_1, const string &external_2)
+{
+    g_external_files.clear();
+    g_external_files.push_back(external_1);
+    if (!external_2.empty())
+        g_external_files.push_back(external_2);
+    return write_clip(filename, false, make_external);
+}
+
+static bool test_external_files()
+{
+    const string clip = "test_damaged_external_clip.mxf";
+    const string file_1 = "test_damaged_external_1.mxf";
+    const string file_2 = "test_damaged_external_2.mxf";
+
+    // a clip that is named twice is opened once and read
+    g_file_package_uid = OP1AFile::CreatePackageUID();
+    bool written = write_clip(clip, false, 0) && write_external_clip(file_1, clip, clip);
+    g_file_package_uid = g_Null_UMID;
+    CHECK(written, "failed to write");
+    {
+        MXFFileReader reader;
+        if (!check_clip(file_1, &reader))
+            return false;
+    }
+
+    // 2 files that name each other. The first file opens the second for each of its 2 tracks, which skips the first
+    // for each of its 2 tracks and is then refused because it has no essence: 2 * (2 + 1) warnings
+    CHECK(write_external_clip(file_1, file_2, "") && write_external_clip(file_2, file_1, ""), "failed to write");
+    g_external_warnings = 0;
+    vlog2_func default_vlog2 = bmx::vlog2;
+    bmx::vlog2 = count_external_warnings;
+    MXFFileReader reader;
+    MXFFileReader::OpenResult result = reader.Open(file_1);
+    bmx::vlog2 = default_vlog2;
+    CHECK(result == MXFFileReader::MXF_RESULT_NO_ESSENCE, "files without essence have result %d", (int)result);
+    CHECK(g_external_warnings == 6, "%d warnings", g_external_warnings);
+
+    remove(clip.c_str());
+    remove(file_1.c_str());
+    remove(file_2.c_str());
+    return true;
+}
+
 // Partition packs that state each other as the previous partition, in a file without a random index pack
 static bool test_partition_circle()
 {
@@ -815,6 +889,7 @@ static const Test TESTS[] =
     {"descriptor_circle",       test_descriptor_circle},
     {"descriptor_named_twice",  test_descriptor_named_twice},
     {"package_circle",          test_package_circle},
+    {"external_files",          test_external_files},
     {"partition_circle",        test_partition_circle},
     {"skip",                    test_skip},
     {"byte_array",              test_byte_array},

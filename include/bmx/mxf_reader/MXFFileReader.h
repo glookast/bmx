@@ -65,6 +65,7 @@ public:
     friend class MXFTextObject;
     friend class FrameMetadataReader;
     friend class EssenceReaderBuffer;
+    friend class DefaultMXFPackageResolver;
 
 public:
     typedef enum
@@ -232,6 +233,7 @@ private:
 
     MXFPackageResolver *mPackageResolver;
     bool mOwnPackageResolver;
+    MXFFileReader *mReferencingReader; // the reader that opened this one for external essence; 0 if there is none
     MXFFileFactory *mFileFactory;
     bool mOwnFilefactory;
 

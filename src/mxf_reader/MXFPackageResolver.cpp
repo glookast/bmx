@@ -221,6 +221,15 @@ vector<ResolvedPackage> DefaultMXFPackageResolver::ResolveSourceClip(SourceClip 
         if (j < mExternalReaders.size() || mFileReader->GetAbsoluteURI() == uri)
             continue;
 
+        // files that reference each other would be opened until there are no file descriptors or stack left
+        const MXFFileReader *referencing_reader = mFileReader->mReferencingReader;
+        while (referencing_reader && !(referencing_reader->GetAbsoluteURI() == uri))
+            referencing_reader = referencing_reader->mReferencingReader;
+        if (referencing_reader) {
+            log_warn("Skipping external MXF file '%s' because it references this file\n", url.c_str());
+            continue;
+        }
+
         string file_location;
         if (uri.IsAbsFile())
             file_location = uri.ToFilename();
@@ -228,6 +237,7 @@ vector<ResolvedPackage> DefaultMXFPackageResolver::ResolveSourceClip(SourceClip 
             file_location = uri.ToString();
         MXFFileReader *file_reader = new MXFFileReader();
         file_reader->SetFileFactory(mFileFactory, false);
+        file_reader->mReferencingReader = mFileReader;
         MXFFileReader::OpenResult result = file_reader->Open(file_location);
         if (result != MXFFileReader::MXF_RESULT_SUCCESS) {
             log_warn("Failed to open external MXF file '%s'\n", url.c_str());
