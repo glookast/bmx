@@ -51,7 +51,7 @@ using namespace mxfpp;
             mxf_log_error("'%s' for item key '%s' failed, at %s:%d\n",                  \
                           #cmd, key_str, __FILENAME__, __LINE__);                       \
             throw MXFException("'%s' for item key '%s' failed, at %s:%d",               \
-                               #cmd, __FILENAME__, __LINE__);                           \
+                               #cmd, key_str, __FILENAME__, __LINE__);                  \
         }                                                                               \
     } while (0)
 

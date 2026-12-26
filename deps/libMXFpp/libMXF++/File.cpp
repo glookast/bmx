@@ -36,6 +36,7 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <set>
 
 #include <libMXF++/MXF.h>
 
@@ -419,7 +420,16 @@ bool File::readPartitions()
                 this_partition = mxf_file_tell(_cFile) - mxf_get_runin_len(_cFile);
             }
 
+            // the packs state their own position and the position of the previous partition, and can therefore
+            // refer to each other in a circle
+            set<uint64_t> read_partitions;
             do {
+                if (!read_partitions.insert(this_partition).second) {
+                    mxf_log_error("Partition pack at offset 0x%" PRIx64 " is its own previous partition\n",
+                                  this_partition);
+                    throw false;
+                }
+
                 seek(mxf_get_runin_len(_cFile) + this_partition, SEEK_SET);
                 readKL(&key, &llen, &len);
                 _partitions.push_back(Partition::read(this, &key, len));

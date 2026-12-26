@@ -45,6 +45,11 @@
 #include <mxf/mxf_macros.h>
 
 
+/* zeros after the value of an item that is read from a file; the length of the longest type read from an array element
+   or an item without a check of its length */
+#define READ_ITEM_PADDING   mxfUMID_extlen
+
+
 static void free_metadata_item_value(MXFMetadataItem *item)
 {
     SAFE_FREE(item->value);
@@ -779,17 +784,22 @@ int mxf_read_filtered_header_metadata(MXFFile *mxfFile, MXFReadFilter *filter,
     CHK_ORET(mxf_is_primer_pack(pkey));
     count += mxfKey_extlen + pllen;
 
+    /* The lengths in the header metadata must add up to headerByteCount, which is checked at the end. A length that goes
+       past the end is refused here, because the rest of the file would first be read as header metadata */
+    CHK_ORET(count <= headerByteCount && plen <= headerByteCount - count);
+
     if (headerMetadata->primerPack != NULL)
     {
         mxf_free_primer_pack(&headerMetadata->primerPack);
     }
-    CHK_ORET(mxf_read_primer_pack(mxfFile, &headerMetadata->primerPack));
+    CHK_ORET(mxf_read_primer_pack_2(mxfFile, headerByteCount - count, &headerMetadata->primerPack));
     count += plen;
 
     while (count < headerByteCount)
     {
         CHK_ORET(mxf_read_kl(mxfFile, &key, &llen, &len));
         count += mxfKey_extlen + llen;
+        CHK_ORET(count <= headerByteCount && len <= headerByteCount - count);
 
         if (mxf_is_filler(&key))
         {
@@ -893,6 +903,8 @@ int mxf_read_and_return_set(MXFFile *mxfFile, const mxfKey *key, uint64_t len,
                     CHK_OFAIL(mxf_read_item(mxfFile, newItem, itemLen));
                     if (mxf_equals_key(&MXF_ITEM_K(InterchangeObject, InstanceUID), &itemKey))
                     {
+                        /* a set that has no whole identifier is refused as one without an identifier is */
+                        CHK_OFAIL(newItem->length >= mxfUUID_extlen);
                         mxf_get_uuid(newItem->value, &newSet->instanceUID);
                         haveInstanceUID = 1;
                     }
@@ -960,8 +972,11 @@ int mxf_read_item(MXFFile *mxfFile, MXFMetadataItem *item, uint16_t len)
 
     CHK_ORET(mxf_file_read(mxfFile, buffer, len) == len);
 
-    CHK_MALLOC_ARRAY_ORET(item->value, uint8_t, len);
+    /* The mxf_get_...() functions take a pointer and no length. The zeros after the value keep a function that is
+       called for a value that is shorter than its type inside the buffer. item->length is the length in the file. */
+    CHK_MALLOC_ARRAY_ORET(item->value, uint8_t, (size_t)len + READ_ITEM_PADDING);
     memcpy(item->value, buffer, len);
+    memset(&item->value[len], 0, READ_ITEM_PADDING);
     item->length = len;
 
     return 1;
@@ -1253,6 +1268,7 @@ int mxf_get_j2k_ext_capabilities(const uint8_t *value, uint16_t value_len, mxfJ2
     int index = 0;
     int rem_len = value_len;
 
+    CHK_ORET(value_len >= 4);
     mxf_get_uint32(value, &result->p_cap);
     shifted_p_cap = result->p_cap;
     rem_len -= 4;
@@ -1366,11 +1382,19 @@ void mxf_get_utf16string(const uint8_t *value, uint16_t valueLen, mxfUTF16Char *
     }
 }
 
+/* The size of a string is returned in a uint16_t and includes the null terminator. A value of 65535 characters without
+   a terminator would have size 0, and the string would be written to a buffer of no size. Such a string loses its last
+   character. */
+static uint16_t limit_string_len(uint16_t valueLen)
+{
+    return valueLen < UINT16_MAX ? valueLen : UINT16_MAX - 1;
+}
+
 /* Note: the size always includes a null terminator */
 uint16_t mxf_get_utf8string_size(const uint8_t *value, uint16_t valueLen)
 {
     const uint8_t *valuePtr = value;
-    const uint8_t *endValue = value + valueLen;
+    const uint8_t *endValue = value + limit_string_len(valueLen);
 
     while (valuePtr != endValue && (*valuePtr))
         valuePtr++;
@@ -1382,7 +1406,7 @@ uint16_t mxf_get_utf8string_size(const uint8_t *value, uint16_t valueLen)
 void mxf_get_utf8string(const uint8_t *value, uint16_t valueLen, char *result)
 {
     const uint8_t *valuePtr = value;
-    const uint8_t *endValue = value + valueLen;
+    const uint8_t *endValue = value + limit_string_len(valueLen);
     char *resultPtr         = result;
 
     while (valuePtr != endValue && (*valuePtr))
@@ -1394,7 +1418,7 @@ void mxf_get_utf8string(const uint8_t *value, uint16_t valueLen, char *result)
 uint16_t mxf_get_iso7string_size(const uint8_t *value, uint16_t valueLen)
 {
     const uint8_t *valuePtr = value;
-    const uint8_t *endValue = value + valueLen;
+    const uint8_t *endValue = value + limit_string_len(valueLen);
 
     while (valuePtr != endValue && (*valuePtr))
         valuePtr++;
@@ -1406,7 +1430,7 @@ uint16_t mxf_get_iso7string_size(const uint8_t *value, uint16_t valueLen)
 void mxf_get_iso7string(const uint8_t *value, uint16_t valueLen, char *result)
 {
     const uint8_t *valuePtr = value;
-    const uint8_t *endValue = value + valueLen;
+    const uint8_t *endValue = value + limit_string_len(valueLen);
     char *resultPtr         = result;
 
     while (valuePtr != endValue && (*valuePtr))
@@ -2213,7 +2237,7 @@ int mxf_grow_array_item(MXFMetadataSet *set, const mxfKey *itemKey, uint32_t ele
         CHK_ORET(newItem->length >= 8);
         mxf_get_array_header(newItem->value, &arrayLen, &existElementLen);
         CHK_ORET(elementLen == existElementLen);
-        CHK_ORET(newItem->length == 8 + arrayLen * existElementLen);
+        CHK_ORET(newItem->length == 8 + (uint64_t)arrayLen * existElementLen);
 
         arrayLen += count;
         CHK_MALLOC_ARRAY_ORET(buffer, uint8_t, 8 + arrayLen * elementLen);
@@ -2582,15 +2606,51 @@ int mxf_get_riff_chunk_id_type_item(MXFMetadataSet *set, const mxfKey *itemKey, 
     GET_VALUE(mxfRIFFChunkIDType_extlen, mxf_get_riff_chunk_id_type);
 }
 
+/* The element count is stated by the file. A count that is larger than the number of elements the item holds is
+   replaced by that number, with a warning: no element is read behind the item and every element that is there is
+   returned, as before. An item that is the array header only, and states elements, is therefore an empty array. An item
+   with data that doesn't hold a single element of the stated length is refused, because that length is wrong or the
+   data was cut. */
+static int get_checked_array_header(const MXFMetadataItem *item, uint32_t *count, uint32_t *elementLen)
+{
+    uint32_t heldCount;
+
+    /* a caller that ignores the result, as some of the examples do, has no elements */
+    *count = 0;
+    CHK_ORET(item->length >= 8);
+
+    mxf_get_array_header(item->value, count, elementLen);
+    if (*count == 0)
+    {
+        return 1;
+    }
+
+    heldCount = (*elementLen == 0 ? 0 : (uint32_t)(item->length - 8) / *elementLen);
+    if (*count > heldCount)
+    {
+        if (heldCount == 0 && (item->length > 8 || *elementLen == 0))
+        {
+            mxf_log_error("Array item states %u elements of length %u and its length is %u"
+                          LOG_LOC_FORMAT, *count, *elementLen, item->length, LOG_LOC_PARAMS);
+            *count = 0;
+            return 0;
+        }
+
+        mxf_log_warn("Array item states %u elements of length %u and holds %u. Using %u\n",
+                     *count, *elementLen, heldCount, heldCount);
+        *count = heldCount;
+    }
+
+    return 1;
+}
+
 int mxf_get_array_item_count(MXFMetadataSet *set, const mxfKey *itemKey, uint32_t *count)
 {
     MXFMetadataItem *item = NULL;
     uint32_t elementLength;
 
     CHK_ORET_GET_ITEM(itemKey, mxf_get_item(set, itemKey, &item));
-    CHK_ORET(item->length >= 8);
-
-    mxf_get_array_header(item->value, count, &elementLength);
+    CHK_ORET(get_checked_array_header(item, count, &elementLength));
 
     return 1;
 }
@@ -2615,9 +2675,7 @@ int mxf_get_array_item_element(MXFMetadataSet *set, const mxfKey *itemKey, uint3
     uint32_t count;
 
     CHK_ORET_GET_ITEM(itemKey, mxf_get_item(set, itemKey, &item));
-    CHK_ORET(item->length >= 8);
-
-    mxf_get_array_header(item->value, &count, &elementLen);
+    CHK_ORET(get_checked_array_header(item, &count, &elementLen));
 
     CHK_ORET(index < count);
 
@@ -2631,10 +2689,9 @@ int mxf_initialise_array_item_iterator(MXFMetadataSet *set, const mxfKey *itemKe
     MXFMetadataItem *item = NULL;
 
     CHK_ORET_GET_ITEM(itemKey, mxf_get_item(set, itemKey, &item));
-    CHK_ORET(item->length >= 8);
 
     arrayIter->item = item;
-    mxf_get_array_header(item->value, &arrayIter->numElements, &arrayIter->elementLength);
+    CHK_ORET(get_checked_array_header(item, &arrayIter->numElements, &arrayIter->elementLength));
     arrayIter->currentElement = 0;
 
     return 1;

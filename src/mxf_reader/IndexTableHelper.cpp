@@ -59,6 +59,10 @@ using namespace mxfpp;
 
 #define RUNTIME_INDEX_SEGMENT_SIZE  1500
 
+// The number of entries is stated by the file. Memory is first allocated for no more than this number of entries
+// (720 kB) and is then doubled as entries are read.
+#define INITIAL_INDEX_ENTRIES       65536
+
 #define GET_TEMPORAL_OFFSET(pos)    (*((int8_t*)&mIndexEntries[(pos) * INTERNAL_INDEX_ENTRY_SIZE]))
 #define GET_KEY_FRAME_OFFSET(pos)   (*((int8_t*)&mIndexEntries[(pos) * INTERNAL_INDEX_ENTRY_SIZE + 1]))
 #define GET_FLAGS(pos)              (*((uint8_t*)&mIndexEntries[(pos) * INTERNAL_INDEX_ENTRY_SIZE + 2]))
@@ -81,9 +85,25 @@ static int add_frame_offset_index_entry(void *data, uint32_t num_entries, MXFInd
     (void)pos_table;
 
     // file offsets use int64_t whilst the index segment stream offset is uint64_t
-    BMX_CHECK(stream_offset <= INT64_MAX);
+    if (stream_offset > INT64_MAX) {
+        log_error("Index entry stream offset 0x%" PRIx64 " is invalid\n", stream_offset);
+        return 0;
+    }
 
-    helper->AppendIndexEntry(num_entries, temporal_offset, key_frame_offset, flags, (int64_t)stream_offset);
+    // this function is called by C code, which an exception must not pass through
+    try
+    {
+        helper->AppendIndexEntry(num_entries, temporal_offset, key_frame_offset, flags, (int64_t)stream_offset);
+    }
+    catch (const BMXException&)
+    {
+        return 0; // was logged
+    }
+    catch (...)
+    {
+        log_error("Failed to append an index entry; the index table segment states %u entries\n", num_entries);
+        return 0;
+    }
 
     return 1;
 }
@@ -94,6 +114,7 @@ IndexTableHelperSegment::IndexTableHelperSegment()
 : IndexTableSegment()
 {
     mIndexEntries = 0;
+    mIndexEntriesCapacity = 0;
     mAllocIndexEntries = 0;
     mNumIndexEntries = 0;
     mEntriesStart = 0;
@@ -231,19 +252,38 @@ void IndexTableHelperSegment::AppendIndexEntry(uint32_t num_entries, int8_t temp
 {
     if (!mIndexEntries) {
         BMX_CHECK(num_entries > 0);
-        mIndexEntries = new unsigned char[INTERNAL_INDEX_ENTRY_SIZE * num_entries];
         mAllocIndexEntries = num_entries;
     }
 
     BMX_CHECK(CanAppendIndexEntry());
 
-    int64_t entry_pos = mEntriesStart + mNumIndexEntries;
+    int64_t entry_pos = (int64_t)mEntriesStart + mNumIndexEntries;
+    if (entry_pos >= mIndexEntriesCapacity)
+        GrowIndexEntries(entry_pos + 1);
+
     GET_TEMPORAL_OFFSET(entry_pos)  = temporal_offset;
     GET_KEY_FRAME_OFFSET(entry_pos) = key_frame_offset;
     GET_FLAGS(entry_pos)            = flags;
     GET_STREAM_OFFSET(entry_pos)    = stream_offset;
 
     mNumIndexEntries++;
+}
+
+void IndexTableHelperSegment::GrowIndexEntries(int64_t min_entries)
+{
+    int64_t new_capacity = mIndexEntriesCapacity * 2;
+    if (new_capacity < INITIAL_INDEX_ENTRIES)
+        new_capacity = INITIAL_INDEX_ENTRIES;
+    if (new_capacity > mAllocIndexEntries)
+        new_capacity = mAllocIndexEntries;
+    BMX_CHECK(new_capacity >= min_entries);
+
+    unsigned char *new_entries = new unsigned char[(size_t)(INTERNAL_INDEX_ENTRY_SIZE * new_capacity)];
+    if (mIndexEntries)
+        memcpy(new_entries, mIndexEntries, (size_t)(INTERNAL_INDEX_ENTRY_SIZE * mIndexEntriesCapacity));
+    delete [] mIndexEntries;
+    mIndexEntries = new_entries;
+    mIndexEntriesCapacity = new_capacity;
 }
 
 bool IndexTableHelperSegment::HaveConstantEditUnitSize()
@@ -308,8 +348,10 @@ void IndexTableHelperSegment::CopyIndexEntries(const IndexTableHelperSegment *fr
     if (from_segment->mHavePairedIndexEntries)
         num_entries *= 2;
 
-    mIndexEntries = new unsigned char[INTERNAL_INDEX_ENTRY_SIZE * num_entries];
-    memcpy(mIndexEntries, from_segment->mIndexEntries, INTERNAL_INDEX_ENTRY_SIZE * num_entries);
+    BMX_CHECK(num_entries <= from_segment->mIndexEntriesCapacity);
+    mIndexEntries = new unsigned char[INTERNAL_INDEX_ENTRY_SIZE * (size_t)num_entries];
+    memcpy(mIndexEntries, from_segment->mIndexEntries, INTERNAL_INDEX_ENTRY_SIZE * (size_t)num_entries);
+    mIndexEntriesCapacity = num_entries;
     mAllocIndexEntries = num_entries;
     mNumIndexEntries = num_entries;
     mHavePairedIndexEntries = from_segment->mHavePairedIndexEntries;

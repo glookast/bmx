@@ -237,6 +237,11 @@ int mxf_create_item_tag(MXFPrimerPack *primerPack, mxfLocalTag *localTag)
 
 int mxf_read_primer_pack(MXFFile *mxfFile, MXFPrimerPack **primerPack)
 {
+    return mxf_read_primer_pack_2(mxfFile, UINT64_MAX, primerPack);
+}
+
+int mxf_read_primer_pack_2(MXFFile *mxfFile, uint64_t maxLen, MXFPrimerPack **primerPack)
+{
     MXFPrimerPack *newPrimerPack = NULL;
     uint32_t itemLength;
     uint32_t numberOfItems;
@@ -248,6 +253,8 @@ int mxf_read_primer_pack(MXFFile *mxfFile, MXFPrimerPack **primerPack)
     CHK_ORET(mxf_create_primer_pack(&newPrimerPack));
 
     CHK_OFAIL(mxf_read_array_header(mxfFile, &numberOfItems, &itemLength));
+    /* the count is stated by the file, and memory is allocated for each entry */
+    CHK_OFAIL(8 + (uint64_t)numberOfItems * 18 <= maxLen);
 
     for (i = 0; i < numberOfItems; i++)
     {

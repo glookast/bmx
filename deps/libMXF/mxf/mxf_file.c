@@ -635,6 +635,9 @@ int mxf_read_local_tl(MXFFile *mxfFile, mxfLocalTag *tag, uint16_t *len)
 
 int mxf_skip(MXFFile *mxfFile, uint64_t len)
 {
+    /* a file position is an int64_t; a larger len would seek backwards, eg. to the same KL again and again */
+    CHK_ORET(len <= INT64_MAX);
+
     if (mxf_file_is_seekable(mxfFile)) {
         return mxf_file_seek(mxfFile, len, SEEK_CUR);
     } else {

@@ -72,6 +72,9 @@ public:
     void Clear();
 
 private:
+    uint32_t GetAllocSize(uint32_t min_size) const;
+
+private:
     unsigned char *mBytes;
     uint32_t mSize;
     bool mIsCopy;

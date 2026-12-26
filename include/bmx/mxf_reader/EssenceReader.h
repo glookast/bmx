@@ -109,6 +109,8 @@ public:
     bool IsComplete() const;
 
 private:
+    void CheckDataAvailable(int64_t size);
+
     uint32_t ReadClipWrappedSamples(uint32_t num_samples);
     uint32_t ReadFrameWrappedSamples(uint32_t num_samples);
 

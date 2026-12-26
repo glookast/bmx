@@ -71,6 +71,8 @@ int mxf_create_item_tag(MXFPrimerPack *primerPack, mxfLocalTag *localTag);
 
 int mxf_write_primer_pack(MXFFile *mxfFile, MXFPrimerPack *primerPack);
 int mxf_read_primer_pack(MXFFile *mxfFile, MXFPrimerPack **primerPack);
+/* As mxf_read_primer_pack, and refuses a primer pack that states more entries than fit into maxLen bytes */
+int mxf_read_primer_pack_2(MXFFile *mxfFile, uint64_t maxLen, MXFPrimerPack **primerPack);
 
 void mxf_get_primer_pack_size(MXFFile *mxfFile, MXFPrimerPack *primerPack, uint64_t *size);
 

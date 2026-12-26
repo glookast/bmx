@@ -54,3 +54,6 @@ add_subdirectory(hevc)
 
 # ST 436 data track unit tests (MPS-1297) - no dependency on apps, runs in lib-only mode too
 add_subdirectory(data_tracks)
+
+# Damaged file unit tests (GKX-1664) - no dependency on apps, runs in lib-only mode too
+add_subdirectory(damaged_files)

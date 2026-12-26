@@ -109,7 +109,7 @@ extern bool BMX_REGRESSION_TEST;
 
 
 
-static int32_t gcd(int32_t a, int32_t b)
+static int64_t gcd(int64_t a, int64_t b)
 {
     if (b == 0)
         return a;
@@ -273,10 +273,23 @@ static void print_hex_quad(char *buffer, size_t buffer_size, const unsigned char
 };
 
 
+// -2^63 / -1 has no result in 64 bits, and the division ends the process on x86
+static int64_t divide_position(int64_t dividend, int64_t divisor)
+{
+    if (divisor == -1)
+        return (int64_t)(0 - (uint64_t)dividend);
+    return dividend / divisor;
+}
+
 int64_t bmx::convert_position(int64_t in_position, int64_t factor_top, int64_t factor_bottom, Rounding rounding)
 {
     if (in_position == 0 || factor_top == factor_bottom)
         return in_position;
+
+    // eg. an edit rate 0/1 in a file; an integer division by 0 ends the process on x86
+    BMX_CHECK_M(factor_bottom != 0, ("Can't convert a position using a rate that is 0"));
+    // -2^63 is its own negative in 64 bits, and so the calls below for a negative position would never end
+    BMX_CHECK_M(in_position != INT64_MIN, ("Can't convert position -2^63"));
 
     if (in_position < 0) {
         if (rounding == ROUND_UP || (rounding == ROUND_AUTO && factor_top < factor_bottom))
@@ -298,13 +311,13 @@ int64_t bmx::convert_position(int64_t in_position, int64_t factor_top, int64_t f
 
     if (in_position <= MAX_INT32) {
         // no chance of overflow (assuming there exists a result that fits into int64_t)
-        return (in_position * factor_top + round_num) / factor_bottom;
+        return divide_position(in_position * factor_top + round_num, factor_bottom);
     } else {
         // separate the calculation into 2 parts so there is no chance of an overflow (assuming there exists
         // a result that fits into int64_t)
         // a*b/c = ((a/c)*c + a%c) * b) / c = (a/c)*b + (a%c)*b/c
         return (in_position / factor_bottom) * factor_top +
-               ((in_position % factor_bottom) * factor_top + round_num) / factor_bottom;
+               divide_position((in_position % factor_bottom) * factor_top + round_num, factor_bottom);
     }
 }
 
@@ -345,10 +358,13 @@ bool bmx::get_sample_sequence(Rational lower_edit_rate, Rational higher_edit_rat
     if (lower_edit_rate == higher_edit_rate) {
         sample_sequence->push_back(1);
     } else {
-        int64_t num_higher_samples = ((int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator) /
-                                        ((int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator);
-        int64_t remainder = ((int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator) %
-                                    ((int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator);
+        int64_t factor_top = (int64_t)higher_edit_rate.numerator * lower_edit_rate.denominator;
+        int64_t factor_bottom = (int64_t)higher_edit_rate.denominator * lower_edit_rate.numerator;
+        if (factor_bottom == 0)
+            return false;
+
+        int64_t num_higher_samples = factor_top / factor_bottom;
+        int64_t remainder = factor_top % factor_bottom;
         if (num_higher_samples > 0) {
             if (remainder == 0) {
                 // fixed integer number of reader samples for each clip sample
@@ -990,15 +1006,26 @@ bmx::UUID bmx::create_uuid_from_name(const string &name)
 
 uint16_t bmx::get_rounded_tc_base(Rational rate)
 {
-    return (uint16_t)((rate.numerator + rate.denominator/2) / rate.denominator);
+    if (rate.denominator == 0)
+        return 0;
+    return (uint16_t)(((int64_t)rate.numerator + rate.denominator / 2) / rate.denominator);
+}
+
+// returns 0 for a rate that is damaged or less than one unit in 2 seconds, eg. 25/65537
+static uint32_t get_rounded_rate(bmx::Rational rate)
+{
+    if (rate.denominator == 0)
+        return 0;
+
+    int64_t rounded_rate = ((int64_t)rate.numerator + rate.denominator / 2) / rate.denominator;
+    return (rounded_rate > 0 && rounded_rate <= UINT32_MAX) ? (uint32_t)rounded_rate : 0;
 }
 
 string bmx::get_duration_string(int64_t count, Rational rate)
 {
-    if (count < 0 || rate.numerator == 0 || rate.denominator == 0)
+    uint32_t rounded_rate = get_rounded_rate(rate);
+    if (count < 0 || rounded_rate == 0)
         return "00:00:00:00";
-
-    uint32_t rounded_rate = (uint32_t)((rate.numerator + rate.denominator/2) / rate.denominator);
 
     int64_t frame = count % rounded_rate;
     int64_t sec = count / rounded_rate;
@@ -1035,10 +1062,9 @@ string bmx::get_generic_duration_string(int64_t count, Rational rate)
 
 string bmx::get_generic_duration_string_2(int64_t count, Rational rate)
 {
-    if (count < 0 || rate.numerator == 0 || rate.denominator == 0)
+    uint32_t rounded_rate = get_rounded_rate(rate);
+    if (count < 0 || rounded_rate == 0)
         return "00:00:00:00";
-
-    uint32_t rounded_rate = (uint32_t)((rate.numerator + rate.denominator/2) / rate.denominator);
 
     int64_t edit_unit = count % rounded_rate;
     int64_t sec = count / rounded_rate;
@@ -1129,22 +1155,29 @@ bmx::Rational bmx::reduce_rational(Rational rational)
     if (rational.numerator == 0 || rational.denominator == 0)
         return ZERO_RATIONAL;
 
-    Rational result = rational;
+    // calculated in 64 bits: -2^31 has no positive value in 32 bits, and dividing it by -1 ends the process on x86
+    int64_t numerator   = rational.numerator;
+    int64_t denominator = rational.denominator;
 
-    int32_t sign = 1;
-    if ((result.numerator < 0) != (result.denominator < 0))
+    int64_t sign = 1;
+    if ((numerator < 0) != (denominator < 0))
         sign = -1;
 
-    if (result.numerator < 0)
-        result.numerator = -result.numerator;
-    if (result.denominator < 0)
-        result.denominator = -result.denominator;
+    if (numerator < 0)
+        numerator = -numerator;
+    if (denominator < 0)
+        denominator = -denominator;
 
-    int32_t d = gcd(result.numerator, result.denominator);
-    result.numerator   /= d;
-    result.denominator /= d;
+    int64_t d = gcd(numerator, denominator);
+    numerator   = sign * (numerator / d);
+    denominator = denominator / d;
 
-    result.numerator *= sign;
+    if (numerator > INT32_MAX || denominator > INT32_MAX)
+        return ZERO_RATIONAL;
+
+    Rational result;
+    result.numerator   = (int32_t)numerator;
+    result.denominator = (int32_t)denominator;
 
     return result;
 }

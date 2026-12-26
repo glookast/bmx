@@ -34,6 +34,7 @@
 #endif
 
 #include <string.h>
+#include <memory>
 #include <vector>
 
 #include <bmx/mxf_helper/ADMCHNAMXFDescriptorHelper.h>
@@ -47,7 +48,7 @@ using namespace mxfpp;
 
 WaveCHNA* bmx::convert_adm_chna_descriptor_to_chunk(const ADM_CHNASubDescriptor *descriptor)
 {
-    WaveCHNA *chunk = new WaveCHNA();
+    unique_ptr<WaveCHNA> chunk(new WaveCHNA()); // a damaged array throws
 
     vector<ADMChannelMapping*> channel_mappings = descriptor->getADMChannelMappingsArray();
     size_t i;
@@ -76,7 +77,7 @@ WaveCHNA* bmx::convert_adm_chna_descriptor_to_chunk(const ADM_CHNASubDescriptor 
         chunk->AppendAudioID(audio_id);
     }
 
-    return chunk;
+    return chunk.release();
 }
 
 ADM_CHNASubDescriptor* bmx::convert_chunk_to_adm_chna_descriptor(HeaderMetadata *header_metadata, const WaveCHNA *chunk)
