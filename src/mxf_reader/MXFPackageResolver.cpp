@@ -215,7 +215,7 @@ vector<ResolvedPackage> DefaultMXFPackageResolver::ResolveSourceClip(SourceClip 
         // check whether file has already been opened
         size_t j;
         for (j = 0; j < mExternalReaders.size(); j++) {
-            if (mExternalReaders[i]->GetAbsoluteURI() == uri)
+            if (mExternalReaders[j]->GetAbsoluteURI() == uri)
                 break;
         }
         if (j < mExternalReaders.size() || mFileReader->GetAbsoluteURI() == uri)

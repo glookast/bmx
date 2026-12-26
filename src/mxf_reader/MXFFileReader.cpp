@@ -39,6 +39,7 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -1840,71 +1841,77 @@ bool MXFFileReader::GetReferencedPackage(Preface *preface, Track *track, int64_t
                                          GenericPackage **ref_package_out, Track **ref_track_out,
                                          int64_t *ref_offset_out)
 {
-    // get the source clip
-    StructuralComponent *track_sequence = track->getSequence();
-    Sequence *sequence = dynamic_cast<Sequence*>(track_sequence);
-    SourceClip *source_clip = dynamic_cast<SourceClip*>(track_sequence);
-    if (sequence) {
-        vector<StructuralComponent*> components = sequence->getStructuralComponents();
-        size_t i;
-        for (i = 0; i < components.size(); i++) {
-            source_clip = dynamic_cast<SourceClip*>(components[i]);
-            if (source_clip)
-                break;
-        }
-    }
-    if (!source_clip)
-        return false;
+    set<Track*> followed_tracks;
+    followed_tracks.insert(track);
 
-    // find the referenced package and timeline track
-    GenericPackage *ref_package = preface->findPackage(source_clip->getSourcePackageID());
-    if (!ref_package)
-        return false;
-    GenericTrack *ref_generic_track = ref_package->findTrack(source_clip->getSourceTrackID());
-    if (!ref_generic_track)
-        return false;
-    Track *ref_track = dynamic_cast<Track*>(ref_generic_track);
-    if (!ref_track)
-        return false;
-
-    int64_t ref_offset = convert_position(normalize_rate(track->getEditRate()),
-                                          source_clip->getStartPosition() + offset_in,
-                                          normalize_rate(ref_track->getEditRate()),
-                                          ROUND_AUTO);
-    ref_offset += ref_track->getOrigin();
-
-    // check the package type and try next referenced package if wrong type
-    bool type_match = false;
-    if (package_type == MATERIAL_PACKAGE_TYPE) {
-        type_match = (dynamic_cast<MaterialPackage*>(ref_package) != 0);
-    } else {
-        SourcePackage *source_package = dynamic_cast<SourcePackage*>(ref_package);
-        if (source_package && source_package->haveDescriptor()) {
-            GenericDescriptor *descriptor = source_package->getDescriptorLight();
-            if (descriptor) {
-                if (package_type == FILE_SOURCE_PACKAGE_TYPE)
-                    type_match = (dynamic_cast<FileDescriptor*>(descriptor) != 0);
-                else
-                    type_match = mDataModel->isSubclassOf(descriptor, &MXF_SET_K(PhysicalDescriptor));
+    while (true)
+    {
+        // get the source clip
+        StructuralComponent *track_sequence = track->getSequence();
+        Sequence *sequence = dynamic_cast<Sequence*>(track_sequence);
+        SourceClip *source_clip = dynamic_cast<SourceClip*>(track_sequence);
+        if (sequence) {
+            vector<StructuralComponent*> components = sequence->getStructuralComponents();
+            size_t i;
+            for (i = 0; i < components.size(); i++) {
+                source_clip = dynamic_cast<SourceClip*>(components[i]);
+                if (source_clip)
+                    break;
             }
         }
-    }
-    if (!type_match) {
-        if (ref_track == track && offset_in == ref_offset) {
-            // avoid infinite recursion on malformed files
-            log_warn("Track %d references itself\n", track->getTrackID());
+        if (!source_clip)
+            return false;
+
+        // find the referenced package and timeline track
+        GenericPackage *ref_package = preface->findPackage(source_clip->getSourcePackageID());
+        if (!ref_package)
+            return false;
+        GenericTrack *ref_generic_track = ref_package->findTrack(source_clip->getSourceTrackID());
+        if (!ref_generic_track)
+            return false;
+        Track *ref_track = dynamic_cast<Track*>(ref_generic_track);
+        if (!ref_track)
+            return false;
+
+        int64_t ref_offset = convert_position(normalize_rate(track->getEditRate()),
+                                              source_clip->getStartPosition() + offset_in,
+                                              normalize_rate(ref_track->getEditRate()),
+                                              ROUND_AUTO);
+        ref_offset += ref_track->getOrigin();
+
+        // check the package type and try next referenced package if wrong type
+        bool type_match = false;
+        if (package_type == MATERIAL_PACKAGE_TYPE) {
+            type_match = (dynamic_cast<MaterialPackage*>(ref_package) != 0);
+        } else {
+            SourcePackage *source_package = dynamic_cast<SourcePackage*>(ref_package);
+            if (source_package && source_package->haveDescriptor()) {
+                GenericDescriptor *descriptor = source_package->getDescriptorLight();
+                if (descriptor) {
+                    if (package_type == FILE_SOURCE_PACKAGE_TYPE)
+                        type_match = (dynamic_cast<FileDescriptor*>(descriptor) != 0);
+                    else
+                        type_match = mDataModel->isSubclassOf(descriptor, &MXF_SET_K(PhysicalDescriptor));
+                }
+            }
+        }
+        if (type_match) {
+            *ref_package_out = ref_package;
+            *ref_track_out   = ref_track;
+            *ref_offset_out  = ref_offset;
+            return true;
+        }
+
+        // the reference that is followed doesn't depend on the offset and so a track that is met again
+        // means that the references go round in a circle
+        if (!followed_tracks.insert(ref_track).second) {
+            log_warn("Track %d references itself\n", ref_track->getTrackID());
             return false;
         }
-        return GetReferencedPackage(preface, ref_track, ref_offset, package_type,
-                                    ref_package_out, ref_track_out, ref_offset_out);
+
+        track     = ref_track;
+        offset_in = ref_offset;
     }
-
-
-    *ref_package_out = ref_package;
-    *ref_track_out   = ref_track;
-    *ref_offset_out  = ref_offset;
-
-    return true;
 }
 
 void MXFFileReader::ProcessDescriptor(mxfpp::FileDescriptor *file_descriptor, MXFTrackInfo *track_info)
@@ -2056,22 +2063,56 @@ void MXFFileReader::ProcessDataDescriptor(FileDescriptor *file_descriptor, MXFDa
 
 void MXFFileReader::IndexMCALabels(GenericDescriptor *descriptor)
 {
-    if (descriptor->haveSubDescriptors()) {
-        vector<SubDescriptor*> sub_descs = descriptor->getSubDescriptors();
-        size_t i;
-        for (i = 0; i < sub_descs.size(); i++) {
-            MCALabelSubDescriptor *label = dynamic_cast<MCALabelSubDescriptor*>(sub_descs[i]);
-            if (label)
-                mMCALabelIndex->RegisterLabel(label);
-        }
-    }
+    // The descriptors are a tree in a valid file, but the references in a file can form anything. A work list is used
+    // rather than recursion, and the order is the order of a recursive walk: a descriptor before its children.
+    // A descriptor that is referenced again is not walked again, because its labels were registered already.
+    // A descriptor that contains itself, directly or through its children, is an error.
 
-    MultipleDescriptor *mult_desc = dynamic_cast<MultipleDescriptor*>(descriptor);
-    if (mult_desc) {
-        vector<GenericDescriptor*> child_descs = mult_desc->getSubDescriptorUIDs();
-        size_t i;
-        for (i = 0; i < child_descs.size(); i++)
-            IndexMCALabels(child_descs[i]);
+    enum WalkState {IS_OPEN, IS_DONE};
+    map<GenericDescriptor*, WalkState> states;
+    vector<pair<GenericDescriptor*, bool> > work; // descriptor and whether its children have been walked
+
+    work.push_back(make_pair(descriptor, false));
+    while (!work.empty()) {
+        GenericDescriptor *next_desc = work.back().first;
+        bool children_done = work.back().second;
+        work.pop_back();
+
+        if (children_done) {
+            states[next_desc] = IS_DONE;
+            continue;
+        }
+
+        map<GenericDescriptor*, WalkState>::const_iterator state = states.find(next_desc);
+        if (state != states.end()) {
+            if (state->second == IS_OPEN) {
+                log_error("Descriptor %s contains itself\n",
+                          get_uuid_string(next_desc->getInstanceUID()).c_str());
+                THROW_RESULT(MXF_RESULT_INVALID_FILE);
+            }
+            continue;
+        }
+        states[next_desc] = IS_OPEN;
+
+        if (next_desc->haveSubDescriptors()) {
+            vector<SubDescriptor*> sub_descs = next_desc->getSubDescriptors();
+            size_t i;
+            for (i = 0; i < sub_descs.size(); i++) {
+                MCALabelSubDescriptor *label = dynamic_cast<MCALabelSubDescriptor*>(sub_descs[i]);
+                if (label)
+                    mMCALabelIndex->RegisterLabel(label);
+            }
+        }
+
+        work.push_back(make_pair(next_desc, true));
+
+        MultipleDescriptor *mult_desc = dynamic_cast<MultipleDescriptor*>(next_desc);
+        if (mult_desc) {
+            vector<GenericDescriptor*> child_descs = mult_desc->getSubDescriptorUIDs();
+            size_t i;
+            for (i = child_descs.size(); i > 0; i--)
+                work.push_back(make_pair(child_descs[i - 1], false));
+        }
     }
 }
 
