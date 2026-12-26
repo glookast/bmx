@@ -542,6 +542,22 @@ static bool test_append_index_entries()
         IndexTableHelperSegment copy;
         copy.CopyIndexEntries(&segment, ENTRIES);
         CHECK(!copy.CanAppendIndexEntry(), "an entry can be appended to a complete copy");
+
+        // a copy can be copied, and a copy of entries that are not there is refused
+        IndexTableHelperSegment copy_2;
+        copy_2.setIndexStartPosition(0);
+        copy_2.setIndexDuration(1000);
+        copy_2.CopyIndexEntries(&copy, 1000);
+        int8_t temporal_offset, key_frame_offset;
+        uint8_t flags;
+        int64_t offset;
+        CHECK(copy_2.GetEditUnit(999, &temporal_offset, &key_frame_offset, &flags, &offset) == 0 && offset == 999000,
+              "entry 999 of a copy is not what was appended");
+        IndexTableHelperSegment copy_3;
+        bool refused = false;
+        try { copy_3.CopyIndexEntries(&copy_2, 1001); }
+        catch (const BMXException&) { refused = true; }
+        CHECK(refused, "1001 of 1000 entries are copied");
     }
     return true;
 }
