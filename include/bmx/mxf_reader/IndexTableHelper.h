@@ -85,8 +85,12 @@ public:
     void CopyIndexEntries(const IndexTableHelperSegment *segment, uint32_t duration);
 
 private:
+    void GrowIndexEntries(int64_t min_entries);
+
+private:
     unsigned char *mIndexEntries;
-    uint32_t mAllocIndexEntries;
+    int64_t mIndexEntriesCapacity;  // number of entries there is memory for
+    uint32_t mAllocIndexEntries;    // number of entries that can be appended, eg. as stated by the file
     uint32_t mNumIndexEntries;
     uint32_t mEntriesStart;
 

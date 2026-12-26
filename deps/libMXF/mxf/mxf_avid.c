@@ -449,8 +449,8 @@ static int get_indirect_int32(MXFMetadataSet *set, const mxfKey *itemKey, int32_
 
     CHK_ORET_GET_ITEM(itemKey, mxf_get_item(set, itemKey, &item));
 
-    /* initial check */
-    if (item->length <= sizeof(prefix_BE) ||
+    /* initial check, which includes the 4 bytes of the value */
+    if (item->length < sizeof(prefix_BE) + 4 ||
         (item->value[0] != 0x42 && item->value[0] != 0x4c))
     {
         return 0;
@@ -1221,19 +1221,19 @@ int mxf_avid_read_index_table_segment_2(MXFFile *mxfFile, uint64_t segmentLen,
                 newSegment->forwardIndexDirection = (tempOptBool ? MXF_OPT_BOOL_TRUE : MXF_OPT_BOOL_FALSE);
                 break;
             case 0x3f09:
-                CHK_ORET(mxf_read_uint32(mxfFile, &deltaEntryArrayLen));
-                CHK_ORET(mxf_read_uint32(mxfFile, &deltaEntryLen));
+                CHK_OFAIL(mxf_read_uint32(mxfFile, &deltaEntryArrayLen));
+                CHK_OFAIL(mxf_read_uint32(mxfFile, &deltaEntryLen));
                 if (deltaEntryArrayLen != 0)
                 {
-                    CHK_ORET(deltaEntryLen == 6);
+                    CHK_OFAIL(deltaEntryLen == 6);
                 }
-                CHK_ORET(localLen == 8 + deltaEntryArrayLen * 6);
+                CHK_OFAIL(localLen == 8 + (uint64_t)deltaEntryArrayLen * 6);
                 entry = deltaEntryArrayLen;
                 for (; entry > 0; entry--)
                 {
-                    CHK_ORET(mxf_read_int8(mxfFile, &posTableIndex));
-                    CHK_ORET(mxf_read_uint8(mxfFile, &slice));
-                    CHK_ORET(mxf_read_uint32(mxfFile, &elementData));
+                    CHK_OFAIL(mxf_read_int8(mxfFile, &posTableIndex));
+                    CHK_OFAIL(mxf_read_uint8(mxfFile, &slice));
+                    CHK_OFAIL(mxf_read_uint32(mxfFile, &elementData));
                     if (addDeltaEntry != NULL)
                     {
                         CHK_OFAIL((*addDeltaEntry)(addDeltaEntryData, deltaEntryArrayLen, newSegment, posTableIndex,
@@ -1246,11 +1246,11 @@ int mxf_avid_read_index_table_segment_2(MXFFile *mxfFile, uint64_t segmentLen,
                 actualLen = 0;
                 if (newSegment->sliceCount > 0)
                 {
-                    CHK_MALLOC_ARRAY_ORET(sliceOffset, uint32_t, newSegment->sliceCount);
+                    CHK_MALLOC_ARRAY_OFAIL(sliceOffset, uint32_t, newSegment->sliceCount);
                 }
                 if (newSegment->posTableCount > 0)
                 {
-                    CHK_MALLOC_ARRAY_ORET(posTable, mxfRational, newSegment->posTableCount);
+                    CHK_MALLOC_ARRAY_OFAIL(posTable, mxfRational, newSegment->posTableCount);
                 }
                 CHK_OFAIL(mxf_read_uint32(mxfFile, &indexEntryArrayLen));
                 actualLen += 4;
@@ -1263,6 +1263,12 @@ int mxf_avid_read_index_table_segment_2(MXFFile *mxfFile, uint64_t segmentLen,
                     mxf_log_warn("Index entry length %u is incorrect; it should be %u\n", indexEntryLen,
                                  (uint32_t)11 + newSegment->sliceCount * 4 + newSegment->posTableCount * 8);
                 }
+                /* an entry has a size of at least 11 bytes, and that is what is read for it */
+                CHK_OFAIL(indexEntryArrayLen == 0 || indexEntryLen >= 11);
+                /* The local len can't be used to check the entry count and so the segment len is used. A segment with
+                   entries that go past its end was always refused, but only after all of them were read */
+                CHK_OFAIL(totalLen <= segmentLen &&
+                          8 + (uint64_t)indexEntryArrayLen * indexEntryLen <= segmentLen - totalLen);
                 entry = indexEntryArrayLen;
                 for (; entry > 0; entry--)
                 {
@@ -1312,7 +1318,7 @@ int mxf_avid_read_index_table_segment_2(MXFFile *mxfFile, uint64_t segmentLen,
             totalLen += localLen;
         }
     }
-    CHK_ORET(totalLen == segmentLen);
+    CHK_OFAIL(totalLen == segmentLen);
 
     *segment = newSegment;
     return 1;
