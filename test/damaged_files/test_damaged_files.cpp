@@ -33,10 +33,14 @@
 #include <bmx/EssenceType.h>
 #include <bmx/Logging.h>
 #include <bmx/Utils.h>
+#include <bmx/avid_mxf/AvidClip.h>
+#include <bmx/essence_parser/SoundConversion.h>
 #include <bmx/mxf_op1a/OP1AFile.h>
 #include <bmx/mxf_reader/FrameMetadataReader.h>
 #include <bmx/mxf_reader/IndexTableHelper.h>
 #include <bmx/mxf_reader/MXFFileReader.h>
+#include <bmx/wave/WaveFileIO.h>
+#include <bmx/wave/WaveReader.h>
 
 #include <libMXF++/MXF.h>
 
@@ -61,11 +65,16 @@ static int pass_count = 0;
 
 static size_t g_largest_new = 0;
 
-static void* counted_new(size_t size)
+static void* counted_malloc(size_t size)
 {
     if (size > g_largest_new)
         g_largest_new = size;
-    void *result = malloc(size > 0 ? size : 1);
+    return malloc(size > 0 ? size : 1);
+}
+
+static void* counted_new(size_t size)
+{
+    void *result = counted_malloc(size);
     if (!result)
         throw std::bad_alloc();
     return result;
@@ -74,6 +83,11 @@ static void* counted_new(size_t size)
 #if !defined(_WIN32)
 void* operator new(size_t size)               { return counted_new(size); }
 void* operator new[](size_t size)             { return counted_new(size); }
+// std::stable_sort uses these. The address sanitizer has its own, and reports memory from those that is freed here
+void* operator new(size_t size, const std::nothrow_t&) noexcept   { return counted_malloc(size); }
+void* operator new[](size_t size, const std::nothrow_t&) noexcept { return counted_malloc(size); }
+void operator delete(void *p, const std::nothrow_t&) noexcept     { free(p); }
+void operator delete[](void *p, const std::nothrow_t&) noexcept   { free(p); }
 void operator delete(void *p) noexcept        { free(p); }
 void operator delete[](void *p) noexcept      { free(p); }
 void operator delete(void *p, size_t) noexcept   { free(p); }
@@ -457,6 +471,73 @@ static bool test_j2k_tile_size()
     return true;
 }
 
+// A Wave file with 40 bytes of samples
+static Bytes make_wave(uint16_t channels, uint16_t bits, uint16_t block_size)
+{
+    static const char header[] = "RIFF\x4c\0\0\0WAVEfmt \x10\0\0\0\1\0\0\0\x80\xbb\0\0\0\0\0\0\0\0\0\0data\x28\0\0\0";
+    Bytes d(header, header + 44);
+    const uint16_t values[3] = {channels, block_size, bits};
+    const size_t positions[3] = {22, 32, 34};
+    for (int i = 0; i < 3; i++) {
+        d[positions[i]] = (unsigned char)values[i];
+        d[positions[i] + 1] = (unsigned char)(values[i] >> 8);
+    }
+    d.resize(d.size() + 40);
+    return d;
+}
+
+// The block size was divided by the number of channels before that was checked; 0 channels ended the process on x86-64
+static bool test_wave_format()
+{
+    static const struct
+    {
+        uint16_t channels;
+        uint16_t bits;
+        uint16_t block_size;
+        int64_t duration; // 0: the file is refused
+    } tests[] =
+    {
+        {2, 16, 4, 10},
+        {1, 24, 3, 13},
+        {1, 8,  1, 40},
+        {0, 16, 4, 0},
+        {0, 16, 0, 0},
+        {2, 0,  0, 0},
+        {2, 16, 0, 0},
+        {0, 0,  0, 0},
+    };
+
+    const string filename = "test_damaged_wave.wav";
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        if (!write_file(filename, make_wave(tests[i].channels, tests[i].bits, tests[i].block_size)))
+            return false;
+        unique_ptr<WaveReader> reader(WaveReader::Open(WaveFileIO::OpenRead(filename), true));
+        CHECK((reader.get() == 0) == (tests[i].duration == 0), "file %d is %s", (int)i, reader.get() ? "opened" : "refused");
+        if (reader.get()) {
+            CHECK(reader->GetNumTracks() == tests[i].channels && reader->GetDuration() == tests[i].duration &&
+                      reader->Read(5) == 5,
+                  "file %d is not read right", (int)i);
+        }
+    }
+    remove(filename.c_str());
+
+    // the same for sound in an MXF file, which is split into its channels with the sizes that the file states
+    const unsigned char samples[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    unsigned char channel[8] = {0};
+    deinterleave_audio(samples, 8, 16, 2, 1, channel, 8);
+    CHECK(channel[0] == 3 && channel[1] == 4 && channel[2] == 7 && channel[3] == 8, "wrong samples");
+    for (int i = 0; i < 2; i++) {
+        bool refused = false;
+        try {
+            deinterleave_audio(samples, 8, i == 0 ? 0 : 16, i == 0 ? 2 : 0, 0, channel, 8);
+        } catch (const BMXException&) {
+            refused = true;
+        }
+        CHECK(refused, "samples of size 0 are accepted, %d", i);
+    }
+    return true;
+}
+
 // The error for an item that is not there named the item with a line number that was used as a pointer
 static bool test_missing_item()
 {
@@ -785,6 +866,72 @@ static bool test_lost_components()
     }
     CHECK(num_refused >= 2 && num_read >= 1, "%d clips are refused and %d are read", num_refused, num_read);
     remove(filename.c_str());
+    return true;
+}
+
+// An OP-Atom file also lists the tracks that are in other files, and is read if one of those lost its components. It is
+// refused if its own track did.
+static bool test_lost_components_op_atom()
+{
+    static const unsigned char list[12] = {0x10, 0x01, 0, 24, 0, 0, 0, 1, 0, 0, 0, 16}; // 1 reference of 16 bytes
+
+    const string filenames[2] = {"test_damaged_lost_components_a1.mxf", "test_damaged_lost_components_a2.mxf"};
+    {
+        AvidClip clip(AVID_DEFAULT_FLAVOUR, FRAME_RATE, new DefaultMXFFileFactory(), true);
+        for (int i = 0; i < 2; i++)
+            clip.CreateTrack(WAVE_PCM, filenames[i]);
+        clip.PrepareWrite();
+        Bytes sound(SOUND_SAMPLES * 2, 1);
+        for (uint32_t i = 0; i < FRAMES * 2; i++)
+            clip.WriteSamples(i % 2, &sound[0], (uint32_t)sound.size(), SOUND_SAMPLES);
+        clip.CompleteWrite();
+    }
+    Bytes intact;
+    if (!read_file(filenames[0], &intact))
+        return false;
+
+    vector<mxfUUID> sequences; // of the sound tracks: the one in this file and the one in the other file
+    {
+        MXFFileReader reader;
+        CHECK(reader.Open(filenames[0]) == MXFFileReader::MXF_RESULT_SUCCESS, "the intact clip is refused");
+        vector<GenericTrack*> tracks = reader.GetHeaderMetadata()->getPreface()->findMaterialPackage()->getTracks();
+        for (size_t i = 0; i < tracks.size(); i++) {
+            StructuralComponent *sequence = dynamic_cast<Track*>(tracks[i])->getSequence();
+            mxfUL data_def = sequence->getDataDefinition();
+            if (mxf_get_ddef_enum(&data_def) == MXF_SOUND_DDEF)
+                sequences.push_back(sequence->getInstanceUID());
+        }
+    }
+    CHECK(sequences.size() == 2, "clip has %d sound tracks", (int)sequences.size());
+
+    for (int i = 0; i < 2; i++) {
+        Bytes d = intact;
+        int num_damaged = 0;
+        for (size_t pos = 0; pos + 16 <= d.size(); pos++) {
+            if (memcmp(&d[pos], &sequences[i], 16) != 0 || get(d, pos - 4, 4) != 0x3c0a0010)
+                continue;
+            for (size_t j = pos + 16; j < pos + 128 && j + 28 <= d.size(); j++) {
+                if (memcmp(&d[j], list, sizeof(list)) == 0) {
+                    put(&d, j + 2, 8, 2);
+                    put(&d, j + 12, 0xfff0, 2); // the rest is an unknown item
+                    put(&d, j + 14, 12, 2);
+                    num_damaged++;
+                    break;
+                }
+            }
+        }
+        CHECK(num_damaged > 0, "sequence %d is not found", i);
+        if (!write_file(filenames[0], d))
+            return false;
+
+        MXFFileReader reader;
+        bool opened = (reader.Open(filenames[0]) == MXFFileReader::MXF_RESULT_SUCCESS);
+        CHECK(opened == (i == 1), "the file is %s with track %d damaged", opened ? "read" : "refused", i);
+        CHECK(!opened || (reader.GetNumTrackReaders() == 1 && reader.GetDuration() == FRAMES * SOUND_SAMPLES),
+              "the file is not read right");
+    }
+    remove(filenames[0].c_str());
+    remove(filenames[1].c_str());
     return true;
 }
 
@@ -1314,6 +1461,7 @@ static const Test TESTS[] =
     {"long_string",             test_long_string},
     {"j2k_ext_capabilities",    test_j2k_ext_capabilities},
     {"j2k_tile_size",           test_j2k_tile_size},
+    {"wave_format",             test_wave_format},
     {"missing_item",            test_missing_item},
     {"short_instance_uid",      test_short_instance_uid},
     {"index_entry_count",       test_index_entry_count},
@@ -1322,6 +1470,7 @@ static const Test TESTS[] =
     {"descriptor_named_twice",  test_descriptor_named_twice},
     {"package_circle",          test_package_circle},
     {"lost_components",         test_lost_components},
+    {"lost_components_op_atom", test_lost_components_op_atom},
     {"source_timecode",         test_source_timecode},
     {"external_files",          test_external_files},
     {"partition_circle",        test_partition_circle},

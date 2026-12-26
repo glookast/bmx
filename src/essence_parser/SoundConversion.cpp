@@ -168,6 +168,7 @@ void bmx::deinterleave_audio(const unsigned char *input_data, uint32_t input_dat
     uint32_t input_block_align = channel_count * ((bits_per_sample + 7) / 8);
     uint32_t output_block_align = (bits_per_sample + 7) / 8;
     uint32_t channel_offset = channel_num * output_block_align;
+    BMX_CHECK(input_block_align > 0); // the sizes can be from a damaged file, and a division by 0 ends the process on x86
     uint32_t sample_count = input_data_size / input_block_align;
     uint32_t i, j;
 
