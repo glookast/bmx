@@ -255,7 +255,7 @@ void GenericStreamReader::Read(FILE *file, BMXIO *bmx_io, unsigned char **data, 
                         // don't allocate a large size that the file states but doesn't have
                         if (len >= LARGE_STREAM_SIZE && mMXFFile->isSeekable()) {
                             int64_t file_size = mMXFFile->size();
-                            if (file_size >= 0 && (int64_t)len > file_size - mMXFFile->tell())
+                            if (file_size > 0 && (int64_t)len > file_size - mMXFFile->tell())
                                 BMX_EXCEPTION(("Stream data size %" PRIu64 " exceeds the file size", len));
                         }
                         buffer.Grow((uint32_t)len);

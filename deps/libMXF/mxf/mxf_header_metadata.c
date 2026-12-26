@@ -784,17 +784,22 @@ int mxf_read_filtered_header_metadata(MXFFile *mxfFile, MXFReadFilter *filter,
     CHK_ORET(mxf_is_primer_pack(pkey));
     count += mxfKey_extlen + pllen;
 
+    /* The lengths in the header metadata must add up to headerByteCount, which is checked at the end. A length that goes
+       past the end is refused here, because the rest of the file would first be read as header metadata */
+    CHK_ORET(count <= headerByteCount && plen <= headerByteCount - count);
+
     if (headerMetadata->primerPack != NULL)
     {
         mxf_free_primer_pack(&headerMetadata->primerPack);
     }
-    CHK_ORET(mxf_read_primer_pack(mxfFile, &headerMetadata->primerPack));
+    CHK_ORET(mxf_read_primer_pack_2(mxfFile, headerByteCount - count, &headerMetadata->primerPack));
     count += plen;
 
     while (count < headerByteCount)
     {
         CHK_ORET(mxf_read_kl(mxfFile, &key, &llen, &len));
         count += mxfKey_extlen + llen;
+        CHK_ORET(count <= headerByteCount && len <= headerByteCount - count);
 
         if (mxf_is_filler(&key))
         {

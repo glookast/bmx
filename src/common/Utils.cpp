@@ -109,7 +109,7 @@ extern bool BMX_REGRESSION_TEST;
 
 
 
-static int32_t gcd(int32_t a, int32_t b)
+static int64_t gcd(int64_t a, int64_t b)
 {
     if (b == 0)
         return a;
@@ -1132,22 +1132,29 @@ bmx::Rational bmx::reduce_rational(Rational rational)
     if (rational.numerator == 0 || rational.denominator == 0)
         return ZERO_RATIONAL;
 
-    Rational result = rational;
+    // calculated in 64 bits: -2^31 has no positive value in 32 bits, and dividing it by -1 ends the process on x86
+    int64_t numerator   = rational.numerator;
+    int64_t denominator = rational.denominator;
 
-    int32_t sign = 1;
-    if ((result.numerator < 0) != (result.denominator < 0))
+    int64_t sign = 1;
+    if ((numerator < 0) != (denominator < 0))
         sign = -1;
 
-    if (result.numerator < 0)
-        result.numerator = -result.numerator;
-    if (result.denominator < 0)
-        result.denominator = -result.denominator;
+    if (numerator < 0)
+        numerator = -numerator;
+    if (denominator < 0)
+        denominator = -denominator;
 
-    int32_t d = gcd(result.numerator, result.denominator);
-    result.numerator   /= d;
-    result.denominator /= d;
+    int64_t d = gcd(numerator, denominator);
+    numerator   = sign * (numerator / d);
+    denominator = denominator / d;
 
-    result.numerator *= sign;
+    if (numerator > INT32_MAX || denominator > INT32_MAX)
+        return ZERO_RATIONAL;
+
+    Rational result;
+    result.numerator   = (int32_t)numerator;
+    result.denominator = (int32_t)denominator;
 
     return result;
 }

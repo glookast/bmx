@@ -509,7 +509,7 @@ void EssenceReader::CheckDataAvailable(int64_t size)
         return;
 
     int64_t file_size = mFile->size();
-    if (file_size < 0)
+    if (file_size <= 0) // not known, eg. a HTTP server that states no length or a length 0
         return;
 
     int64_t file_position = mFile->tell();

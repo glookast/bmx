@@ -809,6 +809,29 @@ static bool test_zero_rate()
     catch (const BMXException&) { refused = true; }
     CHECK(refused, "a position is converted from rate 0/0");
     CHECK(convert_position(FRAME_RATE, 10, SAMPLING_RATE_48K, ROUND_AUTO) == 19200, "wrong position");
+
+    // -2^31 has no positive value in 32 bits; the division by -1 that followed ends the process on x86
+    for (int32_t i = 1; i <= 100; i++) {
+        Rational rate = {INT32_MIN, i};
+        Rational reduced = reduce_rational(rate);
+        CHECK(reduced.denominator > 0 && reduced.numerator < 0 &&
+              (int64_t)reduced.numerator * i == (int64_t)INT32_MIN * reduced.denominator,
+              "-2^31/%d is reduced to %d/%d", i, reduced.numerator, reduced.denominator);
+    }
+    for (int32_t i = 1; i <= 100; i++) {
+        Rational rate = {i, INT32_MIN};
+        Rational reduced = reduce_rational(rate);
+        if (i % 2) // the denominator stays 2^31, which is not an int32_t
+            CHECK(reduced == ZERO_RATIONAL, "%d/-2^31 is reduced to %d/%d", i, reduced.numerator, reduced.denominator);
+        else
+            CHECK(reduced.denominator > 0 && (int64_t)reduced.numerator * INT32_MIN == (int64_t)i * reduced.denominator,
+                  "%d/-2^31 is reduced to %d/%d", i, reduced.numerator, reduced.denominator);
+    }
+    Rational rate = {INT32_MIN, -1};
+    CHECK(reduce_rational(rate) == ZERO_RATIONAL, "2^31/1 is not refused");
+    rate.numerator = -50;
+    rate.denominator = -2;
+    CHECK(reduce_rational(rate) == FRAME_RATE, "-50/-2 is not 25/1");
     return true;
 }
 
@@ -856,6 +879,115 @@ static bool test_element_length()
           reader.ReadErrorMessage().c_str());
     CHECK(g_largest_new < 64 * MB, "allocated %.0f bytes", (double)g_largest_new);
     remove(filename.c_str());
+    return true;
+}
+
+// Reads the header metadata from memory and returns the file position after it
+static bool read_header(const Bytes &d, const KLV &primer, uint64_t header_byte_count, int64_t *end)
+{
+    MemFile f(d);
+    DataModel data_model;
+    HeaderMetadata header(&data_model);
+    mxfKey key;
+    memcpy(&key, &d[primer.key], 16);
+    f.file->seek((int64_t)primer.value, SEEK_SET);
+    bool result = mxf_read_header_metadata(f.file->getCFile(), header.getCHeaderMetadata(), header_byte_count, &key,
+                                           (uint8_t)(primer.value - primer.key - 16), primer.len) != 0;
+    *end = f.file->tell();
+    return result;
+}
+
+// A primer pack that states 2^32 - 1 entries, and a set that states 16 MB, in front of 8 MB of zeros, eg. silence.
+// The zeros must not be read as header metadata: a primer entry of 18 bytes takes about 50 bytes of memory
+static bool test_header_lengths()
+{
+    const string filename = "test_damaged_header_lengths.mxf";
+    Bytes d;
+    CHECK(write_clip(filename, false, 0) && read_file(filename, &d), "failed to write");
+    vector<KLV> klvs = get_klvs(d);
+    size_t p = 0;
+    while (p < klvs.size() && !mxf_is_primer_pack((const mxfKey*)&d[klvs[p].key]))
+        p++;
+    CHECK(p > 0 && p + 1 < klvs.size(), "no primer pack");
+    uint64_t header_byte_count = get(d, klvs[0].value + 32, 8);
+    int64_t header_end = (int64_t)(klvs[p].key + header_byte_count);
+    d.resize((size_t)header_end);
+    d.resize((size_t)header_end + 8 * MB, 0);
+
+    int64_t end;
+    CHECK(read_header(d, klvs[p], header_byte_count, &end) && end == header_end, "header metadata is refused");
+
+    Bytes damaged = d;
+    put(&damaged, klvs[p].value, UINT32_MAX, 4);
+    CHECK(!read_header(damaged, klvs[p], header_byte_count, &end), "a primer pack of 2^32 - 1 entries is accepted");
+    CHECK(end <= header_end, "primer pack is read up to %d, the header ends at %d", (int)end, (int)header_end);
+
+    const KLV &set = klvs[p + 1];
+    CHECK(d[set.key + 16] == 0x83, "length size 0x%02x", d[set.key + 16]);
+    damaged = d;
+    put(&damaged, set.key + 17, 0xffffff, 3);
+    CHECK(!read_header(damaged, klvs[p], header_byte_count, &end), "a set of 16 MB is accepted");
+    CHECK(end <= header_end, "set is read up to %d, the header ends at %d", (int)end, (int)header_end);
+
+    remove(filename.c_str());
+    return true;
+}
+
+static int64_t g_stated_size = 0;
+static int64_t stated_size(MXFFileSysData*) { return g_stated_size; }
+static int not_seekable(MXFFileSysData*)    { return 0; }
+
+// A correct picture element of 33 MB in a file that isn't seekable, that has no known size, and that ends with it
+static bool test_large_element()
+{
+    const string filename = "test_damaged_large_element.mxf";
+    const uint32_t size = 33 * MB;
+    Bytes d;
+    CHECK(write_clip(filename, true, 0) && read_file(filename, &d), "failed to write");
+    remove(filename.c_str());
+    vector<KLV> klvs = get_klvs(d);
+    for (size_t k = 0; k < klvs.size(); k++) {
+        if (mxf_is_index_table_segment((const mxfKey*)&d[klvs[k].key]))
+            d[klvs[k].key + 15] = 0x7f; // an unknown KLV, because the index is for the smaller element
+    }
+    size_t i = 0;
+    while (i < klvs.size() && !(mxf_is_gc_essence_element((const mxfKey*)&d[klvs[i].key]) && d[klvs[i].key + 12] == 0x15))
+        i++;
+    CHECK(i < klvs.size(), "no picture element");
+    Bytes large(d.begin(), d.begin() + klvs[i].key + 16);
+    push8(&large, 0x87);
+    push8(&large, 0);
+    push16(&large, 0);
+    push32(&large, size);
+    large.resize(large.size() + size, 0x42);
+    int64_t element_end = (int64_t)large.size();
+    large.insert(large.end(), d.begin() + klvs[i].value + klvs[i].len, d.end());
+
+    static const char *names[] = {"not seekable", "without a size", "ends with the element", "ends before it"};
+    for (int c = 0; c < 4; c++) {
+        MXFMemoryFile *mem;
+        CHECK(mxf_mem_file_open_read(&large[0], (int64_t)large.size(), 0, &mem), "failed to open memory");
+        MXFFile *c_file = mxf_mem_file_get_file(mem);
+        c_file->size = stated_size;
+        g_stated_size = (c < 2 ? 0 : element_end - (c == 3 ? 1 : 0));
+        if (c == 0)
+            c_file->is_seekable = not_seekable;
+        MXFFileReader reader;
+        CHECK(reader.Open(new File(c_file), filename) == MXFFileReader::MXF_RESULT_SUCCESS, "file %s is refused", names[c]);
+        uint32_t num_read = reader.Read(1);
+        if (c == 3) {
+            CHECK(num_read == 0 && reader.ReadErrorMessage().find("exceeds the file size") != string::npos,
+                  "file that %s: message is '%s'", names[c], reader.ReadErrorMessage().c_str());
+            continue;
+        }
+        CHECK(num_read == 1, "file %s: element is refused: %s", names[c], reader.ReadErrorMessage().c_str());
+        bool found = false;
+        for (size_t t = 0; t < reader.GetNumTrackReaders(); t++) {
+            unique_ptr<Frame> f(reader.GetTrackReader(t)->GetFrameBuffer()->GetLastFrame(true));
+            found = found || (f.get() && f->GetSize() == size && f->GetBytes()[size - 1] == 0x42);
+        }
+        CHECK(found, "file %s: no frame of 33 MB", names[c]);
+    }
     return true;
 }
 
@@ -909,6 +1041,8 @@ static const Test TESTS[] =
     {"byte_array",              test_byte_array},
     {"zero_rate",               test_zero_rate},
     {"element_length",          test_element_length},
+    {"large_element",           test_large_element},
+    {"header_lengths",          test_header_lengths},
     {"system_item_array",       test_system_item_array},
 };
 
