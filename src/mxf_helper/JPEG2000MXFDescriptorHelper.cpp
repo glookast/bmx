@@ -239,14 +239,18 @@ void JPEG2000MXFDescriptorHelper::UpdateFileDescriptor(J2CEssenceParser *essence
 
     // The MXF stored grid are set to equal the JPEG 2000 tiled grid.
     // Note that the JPEG 2000 tiled grid can extend beyond the reference grid - see the rounding up below.
-    int tiled_grid_size_x = essence_parser->GetXsiz() - essence_parser->GetXTOsiz();
-    int tiled_grid_size_y = essence_parser->GetYsiz() - essence_parser->GetYTOsiz();
-    int tile_size_x = essence_parser->GetXTsiz();
-    int tile_size_y = essence_parser->GetYTsiz();
-    int tiles_num_x = (tiled_grid_size_x + tile_size_x - 1) / tile_size_x;  // rounded up
-    int tiles_num_y = (tiled_grid_size_y + tile_size_y - 1) / tile_size_y;  // rounded up
-    pict_descriptor->setStoredWidth(tile_size_x * tiles_num_x);
-    pict_descriptor->setStoredHeight(tile_size_y * tiles_num_y);
+    // The sizes are stated by the codestream and can be anything if it is damaged: calculated in 64 bits, and a tile
+    // size of 0 is refused because an integer division by 0 ends the process on x86.
+    int64_t tiled_grid_size_x = (int64_t)essence_parser->GetXsiz() - essence_parser->GetXTOsiz();
+    int64_t tiled_grid_size_y = (int64_t)essence_parser->GetYsiz() - essence_parser->GetYTOsiz();
+    int64_t tile_size_x = essence_parser->GetXTsiz();
+    int64_t tile_size_y = essence_parser->GetYTsiz();
+    BMX_CHECK_M(tile_size_x > 0 && tile_size_y > 0,
+                ("Invalid JPEG 2000 tile size %ux%u", essence_parser->GetXTsiz(), essence_parser->GetYTsiz()));
+    int64_t tiles_num_x = (tiled_grid_size_x + tile_size_x - 1) / tile_size_x;  // rounded up
+    int64_t tiles_num_y = (tiled_grid_size_y + tile_size_y - 1) / tile_size_y;  // rounded up
+    pict_descriptor->setStoredWidth((uint32_t)(tile_size_x * tiles_num_x));
+    pict_descriptor->setStoredHeight((uint32_t)(tile_size_y * tiles_num_y));
 
     // The MXF sampled grid is assumed to be the MXF default which is the stored grid.
     pict_descriptor->setSampledWidth(pict_descriptor->getStoredWidth());

@@ -143,6 +143,20 @@ string MXFFileReader::ResultToString(OpenResult result)
 }
 
 
+// An array item that states elements and is the array header only is read as an empty array. That is not right for the
+// components of a material package track: the track would be skipped and the clip opened without it.
+static bool have_lost_components(const Sequence *sequence)
+{
+    mxfpp::ByteArray item = sequence->getRawBytesItem(&MXF_ITEM_K(Sequence, StructuralComponents));
+    if (item.length != 8)
+        return false;
+
+    uint32_t count;
+    uint32_t element_len;
+    mxf_get_array_header(item.data, &count, &element_len);
+    return count > 0;
+}
+
 MXFFileReader::MXFFileReader()
 : MXFReader()
 {
@@ -1065,6 +1079,14 @@ void MXFFileReader::ProcessMetadata(Partition *partition)
         SourceClip *mp_source_clip = dynamic_cast<SourceClip*>(track_sequence);
         if (sequence) {
             vector<StructuralComponent*> components = sequence->getStructuralComponents();
+            if (components.empty() && have_lost_components(sequence)) {
+                // an OP-Atom file has one track with essence, and a file without any track is refused below
+                mxfUL op = preface->getOperationalPattern();
+                if (!mxf_is_op_atom(&op)) {
+                    log_error("The components of material package track %u are missing\n", mp_track_id);
+                    THROW_RESULT(MXF_RESULT_INVALID_FILE);
+                }
+            }
             size_t j;
             for (j = 0; j < components.size(); j++) {
                 mp_source_clip = dynamic_cast<SourceClip*>(components[j]);

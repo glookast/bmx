@@ -392,6 +392,71 @@ static bool test_j2k_ext_capabilities()
     return true;
 }
 
+// A JPEG 2000 picture of 240x135 with 3 components, which holds no more than the picture's sizes
+static Bytes make_codestream(uint32_t tile_width, uint32_t tile_height)
+{
+    const uint32_t sizes[8] = {240, 135, 0, 0, tile_width, tile_height, 0, 0};
+    Bytes d;
+    push16(&d, 0xff4f);
+    push16(&d, 0xff51);
+    push16(&d, 38 + 3 * 3);
+    push16(&d, 0);
+    for (int i = 0; i < 8; i++)
+        push32(&d, sizes[i]);
+    push16(&d, 3);
+    for (int i = 0; i < 3; i++) {
+        push8(&d, 7);
+        push8(&d, 1);
+        push8(&d, 1);
+    }
+    push16(&d, 0xffd9);
+    return d;
+}
+
+// The writer divides by the tile size that the picture states; a tile size of 0 ended the process on x86-64
+static bool test_j2k_tile_size()
+{
+    static const struct
+    {
+        uint32_t tile_width;
+        uint32_t tile_height;
+        uint32_t stored_width; // 0: the picture is refused
+        uint32_t stored_height;
+    } tests[] =
+    {
+        {240, 135,  240,    135},
+        {100, 100,  300,    200},
+        {0,   135,  0,      0},
+        {240, 0,    0,      0},
+    };
+
+    const string filename = "test_damaged_tile_size.mxf";
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        Bytes picture = make_codestream(tests[i].tile_width, tests[i].tile_height);
+        bool refused = false;
+        try {
+            OP1AFile clip(OP1A_DEFAULT_FLAVOUR, File::openNew(filename), FRAME_RATE);
+            OP1ATrack *track = clip.CreateTrack(JPEG2000_RGBA);
+            clip.PrepareWrite();
+            track->WriteSamples(&picture[0], (uint32_t)picture.size(), 1);
+            clip.CompleteWrite();
+        } catch (const BMXException&) {
+            refused = true;
+        }
+        CHECK(refused == (tests[i].stored_width == 0), "picture %d is %s", (int)i, refused ? "refused" : "accepted");
+        if (!refused) {
+            MXFFileReader reader;
+            CHECK(reader.Open(filename) == MXFFileReader::MXF_RESULT_SUCCESS, "clip %d is refused", (int)i);
+            const MXFPictureTrackInfo *info =
+                dynamic_cast<const MXFPictureTrackInfo*>(reader.GetTrackReader(0)->GetTrackInfo());
+            CHECK(info && info->stored_width == tests[i].stored_width && info->stored_height == tests[i].stored_height,
+                  "clip %d has the wrong stored size", (int)i);
+        }
+    }
+    remove(filename.c_str());
+    return true;
+}
+
 // The error for an item that is not there named the item with a line number that was used as a pointer
 static bool test_missing_item()
 {
@@ -683,6 +748,42 @@ static bool test_package_circle()
     if (!check_clip(filename, &reader))
         return false;
     CHECK(!reader.HavePhysicalSourceTimecode(), "a physical source package was found");
+    remove(filename.c_str());
+    return true;
+}
+
+// The list of components of one track after the other is cut to the array header, which still states a component. The
+// clip is refused, or read with all its tracks; it was opened without the track that lost its components.
+static bool test_lost_components()
+{
+    static const unsigned char list[12] = {0x10, 0x01, 0, 24, 0, 0, 0, 1, 0, 0, 0, 16}; // 1 reference of 16 bytes
+
+    const string filename = "test_damaged_lost_components.mxf";
+    CHECK(write_clip(filename, false, 0), "failed to write");
+    Bytes intact;
+    if (!read_file(filename, &intact))
+        return false;
+
+    int num_refused = 0;
+    int num_read = 0;
+    for (size_t pos = 0; pos + 28 <= intact.size(); pos++) {
+        if (memcmp(&intact[pos], list, sizeof(list)) != 0)
+            continue;
+        Bytes d = intact;
+        put(&d, pos + 2, 8, 2);
+        put(&d, pos + 12, 0xfff0, 2); // the rest is an unknown item
+        put(&d, pos + 14, 12, 2);
+        if (!write_file(filename, d))
+            return false;
+        MXFFileReader reader;
+        if (reader.Open(filename) != MXFFileReader::MXF_RESULT_SUCCESS) {
+            num_refused++;
+            continue;
+        }
+        CHECK(reader.GetNumTrackReaders() == 2, "opened with %d of 2 tracks", (int)reader.GetNumTrackReaders());
+        num_read++;
+    }
+    CHECK(num_refused >= 2 && num_read >= 1, "%d clips are refused and %d are read", num_refused, num_read);
     remove(filename.c_str());
     return true;
 }
@@ -1212,6 +1313,7 @@ static const Test TESTS[] =
     {"typed_array",             test_typed_array},
     {"long_string",             test_long_string},
     {"j2k_ext_capabilities",    test_j2k_ext_capabilities},
+    {"j2k_tile_size",           test_j2k_tile_size},
     {"missing_item",            test_missing_item},
     {"short_instance_uid",      test_short_instance_uid},
     {"index_entry_count",       test_index_entry_count},
@@ -1219,6 +1321,7 @@ static const Test TESTS[] =
     {"descriptor_circle",       test_descriptor_circle},
     {"descriptor_named_twice",  test_descriptor_named_twice},
     {"package_circle",          test_package_circle},
+    {"lost_components",         test_lost_components},
     {"source_timecode",         test_source_timecode},
     {"external_files",          test_external_files},
     {"partition_circle",        test_partition_circle},
