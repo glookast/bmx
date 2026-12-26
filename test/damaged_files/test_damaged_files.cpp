@@ -981,6 +981,19 @@ static bool test_zero_rate()
     tc_rate.denominator = 4;
     CHECK(get_rounded_tc_base(tc_rate) == 0, "wrong timecode base for a large rate");
 
+    // -2^63 / -1 ends the process on x86-64
+    static const mxfRational negative_rate = {-1, 1 << 30};
+    static const mxfRational lowest_rate = {INT32_MIN, 1};
+    convert_position(negative_rate, 4, lowest_rate, ROUND_DOWN);
+    CHECK(convert_position(negative_rate, 1, lowest_rate, ROUND_DOWN) == (int64_t)1 << 61, "wrong position, rates below 0");
+
+    // less than one unit in 2 seconds: 1 bit of 25/1. A division by 0 ended the process on x86-64
+    static const mxfRational slow_rate = {25, 65537};
+    CHECK(get_duration_string(100, slow_rate) == "00:00:00:00", "wrong duration string for 25/65537");
+    CHECK(get_generic_duration_string_2(100, slow_rate) == "00:00:00:00", "wrong 2nd duration string for 25/65537");
+    CHECK(get_duration_string(100, FRAME_RATE) == "00:00:04:00", "wrong duration string");
+    CHECK(get_generic_duration_string_2(100, FRAME_RATE) == "00:00:04:00 @25Hz", "wrong 2nd duration string");
+
     // -2^31 has no positive value in 32 bits; the division by -1 that followed ends the process on x86
     for (int32_t i = 1; i <= 100; i++) {
         Rational rate = {INT32_MIN, i};
