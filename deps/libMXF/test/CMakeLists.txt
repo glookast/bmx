@@ -28,6 +28,7 @@ endforeach()
 # Tests with an output file argument
 set(tests_with_output
     test_mxf_cache_file
+    test_mxf_disk_file
 )
 
 foreach(test ${tests_with_output})
