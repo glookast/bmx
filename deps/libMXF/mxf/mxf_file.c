@@ -64,6 +64,9 @@
 #define MAX_ZEROS_BUFFER_SIZE   16384
 #define ZEROS_BUFFER_INCREMENT  2048
 
+/* size of the stream buffer of a file that is opened for reading, see set_read_buffer() */
+#define READ_BUFFER_SIZE        65536
+
 
 typedef enum
 {
@@ -77,7 +80,29 @@ struct MXFFileSysData
     FILE *file;
     OpenMode mode;
     int isSeekable;
+    char *readBuffer;
 };
+
+
+/* A file that is read gets a stream buffer of our own. The C library takes the size of its buffer from the block size that
+   the file system reports (st_blksize), and Avid NEXIS reports 2: every index entry was read from the server in pieces of 2
+   bytes, and an index table of 14 MB took an hour and a half instead of half a second (GKX-1730).
+   The buffer has to be given: glibc ignores the size in setvbuf() when the buffer is NULL. Without one the file is read
+   as before. Must be called before any other operation on the stream.
+   Not on Windows, where the buffer doesn't depend on the file system and can't be dropped by fflush(). */
+static void set_read_buffer(MXFFileSysData *sysData)
+{
+#if !defined(_WIN32)
+    if (sysData->mode != READ_MODE || sysData->file == stdin)
+        return;
+
+    sysData->readBuffer = malloc(READ_BUFFER_SIZE);
+    if (sysData->readBuffer && setvbuf(sysData->file, sysData->readBuffer, _IOFBF, READ_BUFFER_SIZE) != 0)
+        SAFE_FREE(sysData->readBuffer);
+#else
+    (void)sysData;
+#endif
+}
 
 
 static int check_file_is_seekable(FILE *file, int *isSeekable)
@@ -118,6 +143,7 @@ static void disk_file_close(MXFFileSysData *sysData)
         fclose(sysData->file);
     }
     sysData->file = NULL;
+    SAFE_FREE(sysData->readBuffer); /* the stream used it until it was closed */
 }
 
 static uint32_t disk_file_read(MXFFileSysData *sysData, uint8_t *data, uint32_t count)
@@ -176,6 +202,11 @@ static int disk_file_seek(MXFFileSysData *sysData, int64_t offset, int whence)
 #if defined(_WIN32)
     return _fseeki64(sysData->file, offset, whence) == 0;
 #else
+    /* A reader that goes back wants what is there now: the header of a file that grows is written anew, and fseeko()
+       stays within the buffer when it can. */
+    if (sysData->readBuffer && offset < (whence == SEEK_SET ? ftello(sysData->file) : 0))
+        fflush(sysData->file);
+
     return fseeko(sysData->file, offset, whence) == 0;
 #endif
 }
@@ -241,6 +272,7 @@ static int disk_file_open(FILE *file, OpenMode mode, MXFFile **mxfFile)
     newDiskFile->file       = file;
     newDiskFile->isSeekable = isSeekable;
     newDiskFile->mode       = mode;
+    set_read_buffer(newDiskFile);
 
     newMXFFile->close         = disk_file_close;
     newMXFFile->read          = disk_file_read;
@@ -269,6 +301,8 @@ static int disk_file_open(FILE *file, OpenMode mode, MXFFile **mxfFile)
 fail:
     if (file != stdin && file != stdout && file != stderr)
         fclose(file);
+    if (newDiskFile)
+        free(newDiskFile->readBuffer);
     SAFE_FREE(newMXFFile);
     SAFE_FREE(newDiskFile);
     return 0;
